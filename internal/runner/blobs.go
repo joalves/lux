@@ -187,6 +187,11 @@ func (u *uploader) loop(ctx context.Context) {
 }
 
 func (u *uploader) pass(ctx context.Context) {
+	if hold := u.r.cfg.UploadHold; hold != "" {
+		if _, err := os.Stat(hold); err == nil {
+			return
+		}
+	}
 	// A Run's state.json is read once per pass, and only for records with
 	// something to upload: a Run keeps up to maxPublished records besides
 	// its snapshots', long after their uploads finished.

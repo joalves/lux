@@ -89,6 +89,10 @@ type Config struct {
 	// names exists, each assignment is held before it is taken up and
 	// acked. See holdAssignment and noteUnknownEpoch.
 	AssignHold string
+	// UploadHold is test-only (LUX_TEST_UPLOAD_HOLD): while the file it
+	// names exists, the uploader uploads nothing, so a test can lose a
+	// host whose snapshot is reported but not uploaded.
+	UploadHold string
 }
 
 type Runner struct {

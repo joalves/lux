@@ -205,6 +205,7 @@ func main() {
 	}
 	// Test-only (tests/suites): not a flag, so it stays out of --help.
 	cfg.AssignHold = os.Getenv("LUX_TEST_ASSIGN_HOLD")
+	cfg.UploadHold = os.Getenv("LUX_TEST_UPLOAD_HOLD")
 	level := slog.LevelInfo
 	if os.Getenv("LUX_DEBUG") != "" {
 		level = slog.LevelDebug

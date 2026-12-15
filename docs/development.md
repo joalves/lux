@@ -207,6 +207,11 @@ assignment before it removes the hold:
 hosts[0].exec("cat", "/tmp/lux-hold.unknown", check=False)  # "run_… 2 sub_…"
 ```
 
+`LUX_TEST_UPLOAD_HOLD`, also read by `lux-runner` only, names a file
+inside the host too: while it exists the runner uploads no blob, so a
+test can take a host away while its snapshot is reported to luxd but only
+on its disk. Removing the file lets the uploads go.
+
 ### A lux to develop against
 
 `--serve` brings the same environment up and leaves it running, with a

@@ -5,6 +5,7 @@ quotas are enforced."""
 
 from __future__ import annotations
 
+import time
 import uuid
 
 import pytest
@@ -189,3 +190,48 @@ def test_retention_spares_resumable_runs(env, lux, runners, hosts):
     lux.run("resume", failed)
     # /d/f came back from the snapshot, so the script exits 0 this time.
     lux.wait_state(failed, "succeeded")
+
+
+def test_a_host_lost_before_its_upload_does_not_lose_the_run(lux, runners, hosts):
+    """A Run moved off a host whose snapshot is reported but still only on
+    that host's disk, which then stops heartbeating (lost: a frozen VM, a
+    network cut, a spot instance going), is not lost with it: it waits for
+    the upload. When the host is back and uploads, the Run resumes on the
+    other host with its state."""
+    a, b = hosts[0], hosts[1]
+    hold = "/tmp/lux-upload-hold"
+    a.exec("touch", hold)
+    runners.start(a, environ={"LUX_TEST_UPLOAD_HOLD": hold})
+    spec = generic(ALPINE_IMAGE, "sh", "-c",
+                   "echo start >> /w/log; echo starts=$(wc -l < /w/log); trap 'exit 0' TERM; while :; do sleep 1; done",
+                   volumes=[{"name": "w", "path": "/w", "kind": "state"}])
+    run_id = lux.submit(spec)
+    lux.wait_output(run_id, "starts=1")
+    runners.start(b)
+    # Moved off a: it snapshots and reports, but uploads nothing.
+    lux.run("hosts", "drain", a.name, "--force-evict")
+    wait_until(lambda: lux.events(run_id, "snapshot"), 60, 0.5, "no snapshot reported")
+    wait_until(lambda: lux.get(run_id).get("stateReason") == "waiting for snapshot upload", 30, 0.5,
+               "the Run is not waiting for the upload")
+    assert not lux.json("snapshots", run_id)[-1]["uploaded"]
+
+    a.pause()
+    try:
+        wait_until(lambda: any(h["name"] == a.name and h["state"] == "lost" for h in lux.json("hosts", "ls")),
+                   60, 0.5, "host a never lost")
+        time.sleep(3)  # a scheduler pass or two with the host lost
+        run = lux.get(run_id)
+        assert run["state"] == "resuming", run
+        assert lux.json("snapshots", run_id)[-1]["available"], lux.json("snapshots", run_id)
+        assert not lux.events(run_id, "snapshot.unavailable")
+    finally:
+        a.unpause()
+    a.exec("rm", "-f", hold)
+    lux.wait_uploaded(run_id, timeout=60)
+    assert lux.events(run_id, "snapshot.uploaded")
+    lux.wait_output(run_id, "starts=2", timeout=90)
+    run = lux.get(run_id)
+    assert run["state"] == "running" and run["placements"][-1]["host"] == b.name, run
+    started = [e for e in lux.json("events", run_id) if e["type"].startswith("snapshot.upload.")]
+    assert {e["type"] for e in started} >= {"snapshot.upload.started", "snapshot.upload.completed"}, started
+    lux.run("terminate", run_id, "--wait")
