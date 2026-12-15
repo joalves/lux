@@ -17,15 +17,20 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/marcioapm/lux/internal/proto"
 )
 
 // Repo is one repository to materialize or push to.
@@ -441,6 +446,9 @@ type Target struct {
 	// Base: the commit the bundle's history stops at (its prerequisite,
 	// which the checkout must have); "" for a bundle of the whole history.
 	Base string
+	// Seeded: fetched without the host's mirror, borrowing the restored
+	// checkout's objects (SyncBundleFrom).
+	Seeded bool
 }
 
 // SyncBundle fetches r.Ref through the host's mirror (with the runner's
@@ -452,11 +460,40 @@ type Target struct {
 // the bundle then holds only what is not in base's history. With base ""
 // or unknown to the mirror, the bundle holds the whole history.
 func (m *Manager) SyncBundle(ctx context.Context, r Repo, base, bundle string) (Target, error) {
+	return m.SyncBundleFrom(ctx, r, base, "", bundle)
+}
+
+// SyncBundleFrom is SyncBundle for a checkout restored on this host (a
+// resume), at checkout (its host path; "" for none). On a host with no
+// mirror of the repository, cloning one whole is not needed to bundle
+// what the checkout lacks: a private scratch repository borrows the
+// checkout's objects (alternates) and fetches only r.Ref from the remote,
+// negotiating from base, a commit luxd says the checkout has. The bundle
+// is then what SyncBundle would have written: the same commit, branch and
+// prerequisite.
+//
+// The checkout is the workload's, so untrusted, and must not change while
+// this runs (the workload is not running: a resume, before its
+// container). Only its object files are read, never its config, hooks or
+// refs (seedable). Its objects stay in the scratch repository, which is
+// removed: the shared mirror, and so any other Run of the tenant, never
+// sees them. Whatever does not hold for a seeded bundle (a mirror already
+// here, no base, a ref that is not a plain name, a checkout that does not
+// pass seedable or lacks base, any git failure) is SyncBundle's way.
+func (m *Manager) SyncBundleFrom(ctx context.Context, r Repo, base, checkout, bundle string) (Target, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
 	var t Target
 	if r.Ref == "" {
 		return t, fmt.Errorf("repository %s: no ref to sync to", r.Name)
+	}
+	if checkout != "" && r.Tenant != "" {
+		if _, err := os.Stat(filepath.Join(m.mirrorPath(r.Tenant, r.URL), "HEAD")); err != nil {
+			if t, err := m.seededBundle(ctx, r, base, checkout, bundle); err == nil {
+				return t, nil
+			}
+			os.Remove(bundle)
+		}
 	}
 	mirror, release, err := m.mirror(ctx, r, false)
 	if err != nil {
@@ -475,11 +512,18 @@ func (m *Manager) SyncBundle(ctx context.Context, r Repo, base, bundle string) (
 		return t, err
 	}
 	defer os.RemoveAll(work)
-	if _, err := git(ctx, work, "", "update-ref", "refs/lux/sync", t.Commit); err != nil {
+	return writeSyncBundle(ctx, work, nil, t, base, bundle)
+}
+
+// writeSyncBundle writes t.Commit as refs/lux/sync of work to bundle, with
+// its history down to base when work has base (syncPrerequisites). extra
+// is git configuration for every command (a seeded scratch's hardening).
+func writeSyncBundle(ctx context.Context, work string, extra []string, t Target, base, bundle string) (Target, error) {
+	if _, err := git(ctx, work, "", append(slices.Clone(extra), "update-ref", "refs/lux/sync", t.Commit)...); err != nil {
 		return t, err
 	}
-	create := []string{"bundle", "create", "--quiet", bundle, "refs/lux/sync"}
-	if exclude := syncPrerequisites(ctx, work, base, t.Commit); len(exclude) > 0 {
+	create := append(slices.Clone(extra), "bundle", "create", "--quiet", bundle, "refs/lux/sync")
+	if exclude := syncPrerequisites(ctx, work, extra, base, t.Commit); len(exclude) > 0 {
 		t.Base = base
 		for _, c := range exclude {
 			create = append(create, "^"+c)
@@ -491,22 +535,182 @@ func (m *Manager) SyncBundle(ctx context.Context, r Repo, base, bundle string) (
 	return t, os.Chmod(bundle, 0o644)
 }
 
+// errNotSeedable: SyncBundleFrom cannot bundle this sync from the
+// checkout; it goes through the mirror.
+var errNotSeedable = errors.New("not seedable from the checkout")
+
+// untrustedObjects is the configuration of every git command in a
+// scratch repository borrowing a checkout's objects: never ask the
+// checkout for its refs (by default git runs for-each-ref in an alternate,
+// reading its config), and never read its commit-graph, multi-pack-index,
+// bitmaps or reverse indexes, which are the workload's claims about
+// objects, not objects.
+var untrustedObjects = []string{"-c", "core.alternateRefsCommand=true", "-c", "core.commitGraph=false",
+	"-c", "core.multiPackIndex=false", "-c", "pack.useBitmaps=false", "-c", "pack.readReverseIndex=false",
+	"-c", "fetch.writeCommitGraph=false"}
+
+// seededBundle is SyncBundleFrom's bundle without a mirror: see there.
+func (m *Manager) seededBundle(ctx context.Context, r Repo, base, checkout, bundle string) (Target, error) {
+	t := Target{Seeded: true}
+	names := refCandidates(r.Ref)
+	if !shaRe.MatchString(base) || names == nil {
+		return t, errNotSeedable
+	}
+	objects, err := seedable(checkout)
+	if err != nil {
+		return t, err
+	}
+	if err := os.MkdirAll(m.mirrors, 0o700); err != nil {
+		return t, err
+	}
+	work, err := os.MkdirTemp(m.mirrors, "seed-")
+	if err != nil {
+		return t, err
+	}
+	defer os.RemoveAll(work)
+	run := func(token string, args ...string) (string, error) {
+		return git(ctx, work, token, append(slices.Concat(noAutoGC, untrustedObjects), args...)...)
+	}
+	if _, err := run("", "init", "--quiet", "--bare"); err != nil {
+		return t, err
+	}
+	if err := os.WriteFile(filepath.Join(work, "objects", "info", "alternates"), []byte(objects+"\n"), 0o600); err != nil {
+		return t, err
+	}
+	// The checkout must have base: it is what the fetch negotiates from,
+	// and the bundle's prerequisite.
+	if _, err := run("", "cat-file", "-e", base+"^{commit}"); err != nil {
+		return t, errNotSeedable
+	}
+	if _, err := run("", "update-ref", "refs/lux/base", base); err != nil {
+		return t, err
+	}
+	// The remote's refs r.Ref can name, fetched under their own names: the
+	// scratch then resolves r.Ref as a fresh mirror would. Asked for by
+	// name: a repository with many refs does not advertise them all (with
+	// each tag's peeled line, name^{}).
+	patterns := []string{"ls-remote", r.URL}
+	for _, n := range names {
+		patterns = append(patterns, n, n+"^{}")
+	}
+	out, err := run(r.Token, patterns...)
+	if err != nil {
+		return t, err
+	}
+	advertised := map[string]string{}
+	for _, l := range strings.Split(out, "\n") {
+		if sha, name, ok := strings.Cut(l, "\t"); ok && shaRe.MatchString(sha) {
+			advertised[name] = sha
+		}
+	}
+	// The commit is the remote's word, never the checkout's: a tag peeled
+	// as the remote peels it. An object the checkout already has is read
+	// from it, so what it says it is must agree.
+	var specs []string
+	want := ""
+	for _, name := range names {
+		if sha, ok := advertised[name]; ok {
+			specs = append(specs, "+"+name+":"+name)
+			if want == "" {
+				want = sha
+				if peeled, ok := advertised[name+"^{}"]; ok {
+					want = peeled
+				}
+			}
+		}
+	}
+	if want == "" {
+		return t, errNotSeedable
+	}
+	// Only what the checkout lacks: the negotiation's one tip is base,
+	// which luxd, not the checkout, says it has. The checkout's refs are
+	// never read.
+	if _, err := run(r.Token, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+		"--negotiation-tip=refs/lux/base", r.URL}, specs...)...); err != nil {
+		return t, err
+	}
+	if _, err := run("", "rev-parse", "--verify", "-q", "refs/heads/"+r.Ref); err == nil {
+		t.Branch = r.Ref
+	}
+	if t.Commit, err = run("", "rev-parse", "--verify", "-q", r.Ref+"^{commit}"); err != nil || t.Commit != want {
+		return t, errNotSeedable
+	}
+	return writeSyncBundle(ctx, work, untrustedObjects, t, base, bundle)
+}
+
+// refCandidates are the full names git resolves ref to, in its order
+// (rev-parse's rules); nil for a ref a seeded bundle does not resolve
+// (a sha, HEAD or another pseudo-ref, an invalid name): those go through
+// the mirror.
+func refCandidates(ref string) []string {
+	if !proto.ValidBranch(ref) || shaRe.MatchString(ref) || strings.Trim(ref, "ABCDEFGHIJKLMNOPQRSTUVWXYZ_") == "" {
+		return nil
+	}
+	var names []string
+	if strings.HasPrefix(ref, "refs/") {
+		names = append(names, ref)
+	}
+	return append(names, "refs/"+ref, "refs/tags/"+ref, "refs/heads/"+ref, "refs/remotes/"+ref, "refs/remotes/"+ref+"/HEAD")
+}
+
+// seedable is the object directory of the checkout at dir when a scratch
+// repository may borrow it: .git and objects real directories, holding
+// only directories and regular files (a symlink would have the runner,
+// root on the host, read outside the volume; a FIFO would hang it), no
+// alternates of its own, and not shallow (its history must be whole for
+// base to stand for everything below it).
+func seedable(dir string) (string, error) {
+	objects := filepath.Join(dir, ".git", "objects")
+	// It becomes a line of the scratch's objects/info/alternates: a
+	// newline in it would add any object directory on the host (another
+	// tenant's mirror, another Run's volume) as an alternate; git
+	// C-unquotes a line starting with " and skips one starting with #.
+	if !filepath.IsAbs(objects) || strings.ContainsFunc(objects, func(c rune) bool { return c < 0x20 || c == 0x7f }) ||
+		strings.HasPrefix(objects, `"`) || strings.HasPrefix(objects, "#") {
+		return "", errNotSeedable
+	}
+	for _, d := range []string{filepath.Join(dir, ".git"), objects} {
+		if fi, err := os.Lstat(d); err != nil || !fi.IsDir() {
+			return "", errNotSeedable
+		}
+	}
+	for _, f := range []string{filepath.Join(objects, "info", "alternates"), filepath.Join(objects, "info", "http-alternates"),
+		filepath.Join(dir, ".git", "shallow")} {
+		if _, err := os.Lstat(f); !errors.Is(err, fs.ErrNotExist) {
+			return "", errNotSeedable
+		}
+	}
+	err := filepath.WalkDir(objects, func(_ string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && !d.Type().IsRegular() {
+			err = errNotSeedable
+		}
+		return err
+	})
+	if err != nil {
+		return "", errNotSeedable
+	}
+	return objects, nil
+}
+
 // syncPrerequisites is what a bundle of commit leaves out, given that the
 // checkout has base: base itself, or, when commit is already in base's
 // history (an empty bundle git refuses to write), commit's parents. nil
 // means the whole history: no base, base not in the mirror, or a root
 // commit.
-func syncPrerequisites(ctx context.Context, work, base, commit string) []string {
+func syncPrerequisites(ctx context.Context, work string, extra []string, base, commit string) []string {
 	if !shaRe.MatchString(base) {
 		return nil
 	}
-	if _, err := git(ctx, work, "", "cat-file", "-e", base+"^{commit}"); err != nil {
+	run := func(args ...string) (string, error) {
+		return git(ctx, work, "", append(slices.Clone(extra), args...)...)
+	}
+	if _, err := run("cat-file", "-e", base+"^{commit}"); err != nil {
 		return nil
 	}
-	if _, err := git(ctx, work, "", "merge-base", "--is-ancestor", commit, base); err != nil {
+	if _, err := run("merge-base", "--is-ancestor", commit, base); err != nil {
 		return []string{base}
 	}
-	parents, err := git(ctx, work, "", "rev-parse", commit+"^@")
+	parents, err := run("rev-parse", commit+"^@")
 	if err != nil || parents == "" {
 		return nil
 	}

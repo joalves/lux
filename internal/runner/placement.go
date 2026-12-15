@@ -606,7 +606,7 @@ func (p *placement) run(ctx context.Context) {
 	}
 	// A resume's sync: fetched now, applied by the shim before init.
 	var syncFailed []proto.SyncResult
-	p.sync, syncFailed = p.prepareSync(startCtx, sp, a.Sync, "", false)
+	p.sync, syncFailed = p.prepareResumeSync(startCtx, sp, a.Sync)
 	for _, res := range syncFailed {
 		p.reportSync(startCtx, res, "")
 	}

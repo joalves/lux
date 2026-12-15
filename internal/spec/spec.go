@@ -814,6 +814,12 @@ func (s *RunSpec) Normalize(d Defaults) error {
 			if r.Path == "" {
 				r.Path = "/workspace/repos/" + r.Name
 			}
+			// The runner writes the checkout's path into git files (a
+			// line of objects/info/alternates): a control character in it
+			// could add lines of the tenant's choosing.
+			if strings.ContainsFunc(r.Path, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+				fail("git.repositories[%d].path %q must not contain control characters", i, r.Path)
+			}
 			r.Path = path.Clean(r.Path)
 			for j, v := range s.Volumes {
 				if v.Kind == "cache" && (Under(r.Path, v.Path) || Under(v.Path, r.Path)) {

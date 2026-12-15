@@ -382,6 +382,28 @@ func TestGitPathsMustBeOnAStateVolume(t *testing.T) {
 	}
 }
 
+// A repository path becomes a line of a git file on the host (a seeded
+// sync's alternates): one with a control character in it is refused.
+func TestGitPathWithControlCharactersIsRefused(t *testing.T) {
+	for _, path := range []string{"/workspace/x\n/srv/lux/mirrors/victim.git", "/workspace/a\rb", "/workspace/a\tb",
+		"/workspace/a\x00b", "/workspace/a\x7fb", "/workspace/a\x1bb"} {
+		s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
+			Volumes: []Volume{{Name: "workspace", Path: "/workspace", Kind: "state"}},
+			Git:     &Git{Repositories: []Repository{{Name: "a", URL: "https://x/a.git", Path: path}}}}
+		var ve *ValidationError
+		if err := s.Normalize(BuiltinDefaults); !errors.As(err, &ve) || !strings.Contains(err.Error(), "git.repositories[0].path") ||
+			!strings.Contains(err.Error(), "control characters") {
+			t.Errorf("%q: got %v", path, err)
+		}
+	}
+	s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
+		Volumes: []Volume{{Name: "workspace", Path: "/workspace", Kind: "state"}},
+		Git:     &Git{Repositories: []Repository{{Name: "a", URL: "https://x/a.git", Path: "/workspace/ü #\"x"}}}}
+	if err := s.Normalize(BuiltinDefaults); err != nil {
+		t.Fatalf("a printable path: %v", err)
+	}
+}
+
 func TestGitURLWithCredentialsIsRefused(t *testing.T) {
 	s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
 		Volumes: []Volume{{Name: "workspace", Path: "/workspace"}},
