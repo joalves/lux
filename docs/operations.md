@@ -45,6 +45,33 @@ the recorded blob size, not a network-transfer counter; retries/fallback can
 transfer more. Upload retry and retention behavior are unchanged. New telemetry
 contains no raw exporter errors, tar contents, environment or user filenames.
 
+A snapshot's background upload is on its Run too, with the same delivery
+caveats, `snapshot_id` correlating it with `snapshot.local.*`:
+
+- `snapshot.upload.started`: the runner tries the snapshot's first pending
+  blob (`blobs`, `bytes`: what is left to upload). Once per snapshot per
+  runner process: a restarted runner announces what it still owes again.
+- `snapshot.upload.failed`: an attempt failed (`blob`, `bytes`,
+  `elapsed_ms` since started, `retrying: true`). Once until the upload
+  completes: the runner retries every 5 s, each attempt in the
+  `blob upload attempt` log.
+- `snapshot.upload.completed`: its last blob is in S3 (`blobs`, `bytes`,
+  `elapsed_ms`, `outcome: success`).
+
+Published artifacts' and checkpoints' uploads have none. luxd itself
+records, durably:
+
+- `snapshot.uploaded`: every volume of the snapshot is in S3, so it
+  survives its host (`snapshotId`, `bytes`, `volumes`, and `available`,
+  false only for a terminated Run's).
+- `snapshot.unavailable`: a Run waiting to resume was lost because its
+  snapshot is gone (`snapshotId`, the `host` that held it, `uploaded`).
+  With `uploaded` false, its only copy was on that host, which was
+  terminated or lost for `LUX_LOST_GRACE` before the upload finished.
+
+A preempted Run whose `snapshot` event has no `snapshot.uploaded` after it
+is resuming from a copy only its old host holds.
+
 ## luxd
 
 `luxd` is stateless. Postgres holds state and S3 holds bytes, so you can
@@ -280,7 +307,7 @@ under a timeout. `luxd check-config` is an alias of `validate`.
 | `LUX_DEFAULT_CPUS`, `LUX_DEFAULT_MEMORY`, `LUX_DEFAULT_DISK`, `LUX_DEFAULT_PIDS` | `2`, `8Gi`, `20Gi`, `4096` | Resources a Run gets when its spec sets none. |
 | `LUX_DEFAULT_DISK_GRACE` | `0s` | `resources.diskGrace` of a Run whose spec sets none (`defaults.disk_grace`): how long it may stay over its disk before it is stopped, `0s` to `1h`. `0s` stops it on the first sample over. Twice its disk stops it at once whatever the grace, on a host without disk scaling; on one with it, the host's [disk pressure](#disk-pressure) guard stops it instead ([disk is measured](runspec.md#rules)). Written into the Run's spec at submit, so changing it leaves existing Runs as they are. |
 | `LUX_PROVIDER_CHECK_EVERY` | `1m` | How often each EC2 pool's instances are listed (orphans terminated, vanished hosts written off). Mind the provider's API limits. |
-| `LUX_LOST_GRACE` | `5m` | How long a lost provisioned host's instance is kept (a runner restart or a network blip is not a loss) before it is terminated. |
+| `LUX_LOST_GRACE` | `5m` | How long a lost provisioned host's instance is kept (a runner restart or a network blip is not a loss) before it is terminated. Also how long any lost host's snapshot copies that are not uploaded yet wait for it to come back and upload them before they are written off. |
 | `LUX_LISTING_LAG` | `1m` | How long after a launch EC2's listings may still miss an instance: until then a host missing from them is not written off. |
 | `LUX_SCALE_DOWN_AFTER` | `10m` | How long a provisioned host stays idle before it is cordoned, then terminated once idle. |
 | `LUX_LAUNCH_TIMEOUT` | `10m` | How long a launched host may take to register before it is terminated. |
@@ -592,6 +619,26 @@ reach S3 in the background:
    - the copy is older than the runner's `--host-ttl` (default 24h).
 
    A copy is never deleted before its upload finished.
+
+   Until then the host's copy is the only one, and a Run resuming from it
+   on another host waits for the upload ("waiting for snapshot upload").
+   If the host stops heartbeating meanwhile, it is lost after `LUX_LEASE`
+   and its live placements with it, but not its copies: a host that is
+   only unreachable (a network blip, a runner restart) comes back and
+   finishes the upload, and the Run resumes. They are written off (the
+   snapshot unavailable, and a Run waiting on it `lost`, with a
+   `snapshot.unavailable` event) when the host is terminated, or once it
+   has been lost for `LUX_LOST_GRACE` (5 minutes by default). An upload
+   that lands later still makes the snapshot available again, for a
+   `lux resume`.
+
+   **Spot interruptions**: EC2 gives two minutes. The stop's grace is at
+   most half of that, then the state volumes are exported and compressed
+   one after another, and only then uploaded. A large state volume (about
+   1 GB compressed, 90 s to export) does not fit: the instance is gone
+   before the upload starts, and the Run is lost with it. Keep state
+   volumes small on spot Runs, or use on-demand capacity for Runs whose
+   state is large.
 3. A runner downloads a snapshot through a presigned S3 URL, valid for 15
    minutes: it asks `GET /runner/v1/blobs/{id}`, and luxd redirects it only
    for the volumes of the snapshot a Run placed on that host is restoring

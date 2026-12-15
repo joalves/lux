@@ -1979,17 +1979,25 @@ func (p *placement) snapshot(ctx, exportCtx context.Context) (result *proto.Snap
 // snapshotObservation sends bounded, best-effort telemetry, not lifecycle reports.
 // Only bounded identifiers and measurements belong here, never exporter errors.
 func (p *placement) snapshotObservation(ctx context.Context, typ string, data map[string]any) {
-	args := []any{"run", p.runID, "epoch", p.epoch}
+	p.r.observe(ctx, p.runID, p.epoch, typ, data)
+}
+
+// observe logs a snapshot observation and sends it to luxd as a Run event,
+// in the background: telemetry, never awaited, and outside placement
+// fencing (a stale nack fences nothing). Only bounded identifiers and
+// measurements belong in data, never exporter or upload errors.
+func (r *Runner) observe(ctx context.Context, runID string, epoch int, typ string, data map[string]any) {
+	args := []any{"run", runID, "epoch", epoch}
 	for key, value := range data {
 		args = append(args, key, value)
 	}
-	p.r.log.Info(typ, args...)
+	r.log.Info(typ, args...)
 	go func() {
 		c, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
 		// A delayed telemetry reply must not fence a finished placement or
 		// overwrite the next epoch's run state.
-		_ = p.r.conn.Report(c, proto.Frame{Type: proto.MsgRunEvent, RunID: p.runID, Epoch: p.epoch,
+		_ = r.conn.Report(c, proto.Frame{Type: proto.MsgRunEvent, RunID: runID, Epoch: epoch,
 			Data: proto.Marshal(proto.RunEvent{Type: typ, Data: data})})
 	}()
 }

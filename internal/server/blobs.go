@@ -362,17 +362,42 @@ func (s *Server) blobUploaded(ctx context.Context, b *runnerBlob) error {
 // arrived: its snapshot once every volume is a volume blob of the same Run
 // and placement (epoch) in S3, the placement once it has reported its
 // snapshot and none of its blobs is left on the host (a published
-// artifact's upload while it runs is not the placement's).
+// artifact's upload while it runs is not the placement's). A snapshot
+// written off while its upload was still owed (hostsGone: its host lost
+// past LostGrace, or terminated, and then back) is available again: every
+// volume is in S3 after all. Not a terminated Run's: retention has it.
 func markUploaded(ctx context.Context, tx pgx.Tx, runID string, epoch int) error {
-	if _, err := tx.Exec(ctx, `UPDATE snapshots s SET uploaded = true
+	rows, err := tx.Query(ctx, `UPDATE snapshots s SET uploaded = true,
+			available = s.available OR NOT EXISTS (SELECT 1 FROM runs r WHERE r.id = s.run_id AND r.state = 'terminated')
 		WHERE s.run_id = $1 AND s.epoch = $2 AND NOT s.uploaded AND NOT EXISTS (
 			SELECT 1 FROM jsonb_array_elements(coalesce(nullif(s.manifest->'volumes', 'null'), '[]')) v
 			WHERE NOT EXISTS (SELECT 1 FROM blobs b
 				WHERE b.id = v->>'blobId' AND b.run_id = s.run_id AND b.epoch = s.epoch
-				  AND b.kind = 'volume' AND b.location = 's3'))`, runID, epoch); err != nil {
+				  AND b.kind = 'volume' AND b.location = 's3'))
+		RETURNING s.tenant_id, s.id, s.available, jsonb_array_length(coalesce(nullif(s.manifest->'volumes', 'null'), '[]')),
+			(SELECT coalesce(sum((v->>'size')::bigint), 0) FROM jsonb_array_elements(coalesce(nullif(s.manifest->'volumes', 'null'), '[]')) v)`,
+		runID, epoch)
+	if err != nil {
 		return err
 	}
-	_, err := tx.Exec(ctx, `UPDATE placements p SET uploaded_at = now()
+	type done struct {
+		TenantID, ID string
+		Available    bool
+		Volumes      int
+		Bytes        int64
+	}
+	snaps, err := pgx.CollectRows(rows, pgx.RowToStructByPos[done])
+	if err != nil {
+		return err
+	}
+	// The proof that a snapshot survives its host, on its Run.
+	for _, sn := range snaps {
+		if err := addEvent(ctx, tx, sn.TenantID, runID, epoch, "snapshot.uploaded",
+			map[string]any{"snapshotId": sn.ID, "bytes": sn.Bytes, "volumes": sn.Volumes, "available": sn.Available}); err != nil {
+			return err
+		}
+	}
+	_, err = tx.Exec(ctx, `UPDATE placements p SET uploaded_at = now()
 		WHERE p.run_id = $1 AND p.epoch = $2 AND p.uploaded_at IS NULL AND p.snapshot_done_at IS NOT NULL AND NOT EXISTS (
 			SELECT 1 FROM blobs b WHERE b.run_id = $1 AND b.epoch = $2 AND b.location = 'host')`, runID, epoch)
 	return err

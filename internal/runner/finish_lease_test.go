@@ -249,7 +249,8 @@ func isSnapshotTimingTelemetry(fr proto.Frame) bool {
 	}
 	switch ev.Type {
 	case "snapshot.local.started", "snapshot.local.completed", "snapshot.local.failed",
-		"snapshot.volume.started", "snapshot.volume.completed", "snapshot.volume.failed":
+		"snapshot.volume.started", "snapshot.volume.completed", "snapshot.volume.failed",
+		"snapshot.upload.started", "snapshot.upload.completed", "snapshot.upload.failed":
 		return true
 	}
 	return false

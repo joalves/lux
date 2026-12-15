@@ -155,9 +155,15 @@ func readRecordFile(path string) (*snapshotRecord, error) {
 type uploader struct {
 	r  *Runner
 	kc chan struct{}
+	// Snapshot ids whose upload this process announced (snapshot.upload.
+	// started) and whose failure it reported (snapshot.upload.failed):
+	// once each, not on every retry. Only the uploader's goroutine.
+	started, failed map[string]time.Time
 }
 
-func newUploader(r *Runner) *uploader { return &uploader{r: r, kc: make(chan struct{}, 1)} }
+func newUploader(r *Runner) *uploader {
+	return &uploader{r: r, kc: make(chan struct{}, 1), started: map[string]time.Time{}, failed: map[string]time.Time{}}
+}
 
 func (u *uploader) kick() {
 	select {
@@ -210,6 +216,7 @@ func (u *uploader) pass(ctx context.Context) {
 		if rec.Epoch == stale {
 			continue
 		}
+		u.announce(ctx, snapID, rec)
 		done := true
 		for _, up := range rec.Uploads {
 			if up.Done {
@@ -231,6 +238,7 @@ func (u *uploader) pass(ctx context.Context) {
 			if err != nil {
 				if ctx.Err() == nil {
 					u.r.log.Warn("upload failed; will retry", "blob", up.BlobID, "err", err)
+					u.uploadFailed(ctx, snapID, rec, up)
 				}
 				done = false
 				break
@@ -244,12 +252,76 @@ func (u *uploader) pass(ctx context.Context) {
 				}
 			})
 		}
+		if done {
+			u.uploadCompleted(ctx, snapID, rec)
+		}
 		// A discarded Run's last uploads are done: nothing left to keep.
 		if done && rec.Discard {
 			removeSnapshotFiles(u.r, snapID, rec)
 		}
 	}
 }
+
+// Upload observations (snapshot.upload.*), as snapshotObservation's: a
+// snapshot's upload, not a published artifact's or a checkpoint's. started
+// once per snapshot and process, when its first pending blob is tried;
+// failed once until it completes, at the first failed attempt (it is
+// retried every pass; the blob upload attempt log has each); completed
+// when its last blob is in S3. A blob luxd deleted (retention) counts as
+// done. elapsed_ms is from started.
+func (u *uploader) announce(ctx context.Context, snapID string, rec *snapshotRecord) {
+	if !snapshotUpload(rec) || allUploaded(rec) {
+		return
+	}
+	if _, ok := u.started[snapID]; ok {
+		return
+	}
+	u.started[snapID] = time.Now()
+	var pending int
+	var bytes int64
+	for _, up := range rec.Uploads {
+		if !up.Done {
+			pending++
+			bytes += up.Size
+		}
+	}
+	u.r.observe(ctx, rec.RunID, rec.Epoch, "snapshot.upload.started",
+		map[string]any{"snapshot_id": snapID, "blobs": pending, "bytes": bytes})
+}
+
+func (u *uploader) uploadFailed(ctx context.Context, snapID string, rec *snapshotRecord, up pendingUpload) {
+	start, ok := u.started[snapID]
+	if !ok {
+		return
+	}
+	if _, reported := u.failed[snapID]; reported {
+		return
+	}
+	u.failed[snapID] = time.Now()
+	u.r.observe(ctx, rec.RunID, rec.Epoch, "snapshot.upload.failed",
+		map[string]any{"snapshot_id": snapID, "blob": up.BlobID, "bytes": up.Size,
+			"elapsed_ms": time.Since(start).Milliseconds(), "retrying": true})
+}
+
+func (u *uploader) uploadCompleted(ctx context.Context, snapID string, rec *snapshotRecord) {
+	start, ok := u.started[snapID]
+	if !ok {
+		return
+	}
+	delete(u.started, snapID)
+	delete(u.failed, snapID)
+	var bytes int64
+	for _, up := range rec.Uploads {
+		bytes += up.Size
+	}
+	u.r.observe(ctx, rec.RunID, rec.Epoch, "snapshot.upload.completed",
+		map[string]any{"snapshot_id": snapID, "blobs": len(rec.Uploads), "bytes": bytes,
+			"elapsed_ms": time.Since(start).Milliseconds(), "outcome": "success"})
+}
+
+// snapshotUpload: rec is a placement's exit snapshot, not a published
+// artifact's or a checkpoint's record.
+func snapshotUpload(rec *snapshotRecord) bool { return rec.Published == nil && rec.Checkpoint == nil }
 
 // uploadOrder: snapshots' records before published artifacts' (a resume
 // elsewhere waits for a snapshot), each group oldest first.

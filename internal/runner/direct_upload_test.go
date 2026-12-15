@@ -15,6 +15,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -397,6 +398,9 @@ func uploadRunner(t *testing.T, fk *directFake, published bool) (*Runner, string
 	}
 	r := &Runner{cfg: Config{DataDir: dir}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	r.api = fk.api()
+	// Polling, never answered: upload observations queue in pollReports.
+	r.conn = newConn(r)
+	r.conn.polling = true
 	r.uploads = newUploader(r)
 	blob := r.blobPath("blob1")
 	if err := os.WriteFile(blob, []byte("blob bytes"), 0o600); err != nil {
@@ -653,5 +657,88 @@ func TestUploaderRetryStartsAFreshUpload(t *testing.T) {
 	r.uploads.pass(context.Background())
 	if !uploadDone(t, r, id) || len(fk.requests) != 2 {
 		t.Fatalf("done %v after %d /upload requests", uploadDone(t, r, id), len(fk.requests))
+	}
+}
+
+// uploadObservations are the snapshot.upload.* events the runner sent so far.
+func uploadObservations(t *testing.T, r *Runner) []proto.RunEvent {
+	t.Helper()
+	r.conn.mu.Lock()
+	defer r.conn.mu.Unlock()
+	var out []proto.RunEvent
+	for _, fr := range r.conn.pollReports {
+		var ev proto.RunEvent
+		if fr.Type != proto.MsgRunEvent || json.Unmarshal(fr.Data, &ev) != nil || !strings.HasPrefix(ev.Type, "snapshot.upload.") {
+			continue
+		}
+		if fr.RunID != "run1" || fr.Epoch != 1 || ev.Data["snapshot_id"] != "rec1" {
+			t.Errorf("%s: run %q epoch %d snapshot %v", ev.Type, fr.RunID, fr.Epoch, ev.Data["snapshot_id"])
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+func observationTypes(evs []proto.RunEvent) []string {
+	var types []string
+	for _, ev := range evs {
+		types = append(types, ev.Type)
+	}
+	return types
+}
+
+// A snapshot's upload is observable on its Run: started when its first
+// blob is tried, failed once (not on every retry), completed when its last
+// blob is in S3. A published artifact's upload is not a snapshot's.
+func TestUploaderObservesSnapshotUploads(t *testing.T) {
+	fk := newDirectFake(t)
+	failing := true
+	fk.upload = func(w http.ResponseWriter) bool {
+		if !failing {
+			return false
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `{"error":{"code":"internal","message":"internal error"}}`)
+		return true
+	}
+	r, id := uploadRunner(t, fk, false)
+	r.uploads.pass(context.Background())
+	r.uploads.pass(context.Background())
+	if uploadDone(t, r, id) {
+		t.Fatal("done while luxd fails")
+	}
+	var evs []proto.RunEvent
+	waitFor(t, "started and failed", func() bool { evs = uploadObservations(t, r); return len(evs) >= 2 })
+	if got := observationTypes(evs); !slices.Equal(got, []string{"snapshot.upload.started", "snapshot.upload.failed"}) {
+		t.Fatalf("events %v", got)
+	}
+	if evs[0].Data["bytes"] != 10.0 || evs[0].Data["blobs"] != 1.0 || evs[1].Data["blob"] != "blob1" {
+		t.Errorf("started %v failed %v", evs[0].Data, evs[1].Data)
+	}
+
+	failing = false
+	r.uploads.pass(context.Background())
+	if !uploadDone(t, r, id) {
+		t.Fatal("not done")
+	}
+	waitFor(t, "completed", func() bool { evs = uploadObservations(t, r); return len(evs) >= 3 })
+	if got := observationTypes(evs); !slices.Equal(got, []string{"snapshot.upload.started", "snapshot.upload.failed", "snapshot.upload.completed"}) {
+		t.Fatalf("events %v", got)
+	}
+	if done := evs[2].Data; done["outcome"] != "success" || done["bytes"] != 10.0 {
+		t.Errorf("completed %v", done)
+	}
+	// Nothing left to upload: no more events.
+	r.uploads.pass(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if n := len(uploadObservations(t, r)); n != 3 {
+		t.Errorf("%d events after a pass with nothing to upload", n)
+	}
+
+	pub, _ := uploadRunner(t, newDirectFake(t), true)
+	pub.uploads.pass(context.Background())
+	time.Sleep(50 * time.Millisecond)
+	if evs := uploadObservations(t, pub); len(evs) != 0 {
+		t.Errorf("a published artifact's upload observed: %v", observationTypes(evs))
 	}
 }

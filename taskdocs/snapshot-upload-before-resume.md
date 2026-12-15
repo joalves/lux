@@ -111,17 +111,30 @@ No event says the blobs ever reached S3; `lux snapshots` shows the snapshot
 
 ## Fix in this branch
 
-- luxd no longer writes off a lost host's un-uploaded snapshots at once:
-  `reapHosts` leaves them; they become unavailable only when the host is
-  terminated (as before) or has been lost longer than `LUX_LOST_GRACE`
-  (default 5 min; the same grace after which a provisioned host's instance
-  is terminated). Meanwhile the Run waits ("waiting for snapshot upload:
-  its host is unreachable"); a host that comes back uploads and the Run
-  resumes.
+- luxd no longer writes off a lost host's un-uploaded snapshots when it
+  marks the host lost (`reapHosts`): only uploaded copies are forgotten
+  there. The rest become unavailable when the host is terminated (as
+  before: the provider says the instance is gone) or has been lost longer
+  than `LUX_LOST_GRACE` (`reapLostCopies`, default 5 min, the grace after
+  which a provisioned host's instance is terminated anyway). Meanwhile the
+  Run waits ("waiting for snapshot upload"); a host that comes back
+  uploads, and the Run resumes from that snapshot.
+- An upload that lands after the write-off makes the snapshot available
+  again (not a terminated Run's), so `lux resume` of the lost Run works.
 - Events: the runner reports `snapshot.upload.started`,
-  `snapshot.upload.failed` and `snapshot.upload.completed` (best effort, as
-  PR #169's telemetry); luxd records `snapshot.uploaded` when a snapshot's
-  last volume reaches S3, and `snapshot.unavailable` (with its host and why)
-  when it gives a Run up as lost for it.
+  `snapshot.upload.failed` (once until it completes) and
+  `snapshot.upload.completed`, best effort as PR #169's telemetry; luxd
+  records `snapshot.uploaded` when a snapshot's last volume is in S3, and
+  `snapshot.unavailable` (its host, whether it was uploaded) when a Run is
+  lost for it.
 
-Not done: faster or streamed export and upload (defect 1). See the PR.
+What this does **not** change: a spot instance EC2 really takes back
+before the upload starts still loses the only copy. In the incident the
+provider reconcile (once a minute) would have found the instance gone and
+terminated the host, so the Run would still have ended `lost`, a minute or
+so later, now with events saying why. Defect 1 needs the export and upload
+to fit in the notice: uploading each volume as soon as it is exported (luxd
+must learn a blob before the snapshot report, a protocol change), streaming
+multipart parts while compressing (parts' SHA-256s are presigned up front
+today), or a faster export on eviction (which phase is slow is not known:
+see `stream_ms`). Left as follow-up.

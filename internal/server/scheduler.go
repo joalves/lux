@@ -561,9 +561,19 @@ func (s *Server) pickHost(ctx context.Context, tx pgx.Tx, r pendingRun, hosts []
 // its pool has one.
 func (s *Server) noHost(ctx context.Context, tx pgx.Tx, r pendingRun, wait string) error {
 	if wait == "snapshot unavailable" {
-		_, err := s.endRun(ctx, tx, runEnd{tenantID: r.TenantID, runID: r.ID, epoch: r.Epoch,
-			policy: r.Spec.ResumePolicy, state: StateLost, reason: snapshotUnavailableReason})
-		return err
+		// Why, on the Run: no upload of it ever finished, and the host that
+		// held the only copy was terminated or lost past LostGrace.
+		var snapHost string
+		var uploaded bool
+		if err := tx.QueryRow(ctx, `SELECT coalesce(host_id, ''), uploaded FROM snapshots WHERE id = $1`, *r.SnapshotID).Scan(&snapHost, &uploaded); err != nil {
+			return err
+		}
+		if _, err := s.endRun(ctx, tx, runEnd{tenantID: r.TenantID, runID: r.ID, epoch: r.Epoch,
+			policy: r.Spec.ResumePolicy, state: StateLost, reason: snapshotUnavailableReason}); err != nil {
+			return err
+		}
+		return addEvent(ctx, tx, r.TenantID, r.ID, r.Epoch, "snapshot.unavailable",
+			map[string]any{"snapshotId": *r.SnapshotID, "host": snapHost, "uploaded": uploaded})
 	}
 	// Its pool's provider. A removed pool (retired) has no stand-in;
 	// re-creating it (the same row) serves the Run again.

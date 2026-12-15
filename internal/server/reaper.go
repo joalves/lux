@@ -28,10 +28,10 @@ func (s *Server) reaperLoop(ctx context.Context) {
 	}
 }
 
-// storageReapEvery is how often reapSuperseded, reapRetention and
-// reapTransient run: their deadlines are uploads and days, and each scans
-// every Run with retainable blobs, so they need not run every tick as
-// leases and hosts do.
+// storageReapEvery is how often reapLostCopies, reapSuperseded,
+// reapRetention and reapTransient run: their deadlines are minutes, uploads
+// and days, and each scans snapshots or every Run with retainable blobs, so
+// they need not run every tick as leases and hosts do.
 const storageReapEvery = time.Minute
 
 // reapOnce is one reaper tick. lastStorage is when the storage reapers
@@ -40,7 +40,7 @@ func (s *Server) reapOnce(ctx context.Context, lastStorage *time.Time) {
 	reapers := []func(context.Context) error{s.reapLeases, s.reapHosts, s.reapTimeouts, s.reapIdle, s.reapExpiry}
 	if time.Since(*lastStorage) >= storageReapEvery {
 		*lastStorage = time.Now()
-		reapers = append(reapers, s.reapSuperseded, s.reapRetention, s.reapTransient)
+		reapers = append(reapers, s.reapLostCopies, s.reapSuperseded, s.reapRetention, s.reapTransient)
 	}
 	reapers = append(reapers, s.reapOutdatedStaticHosts)
 	for _, f := range reapers {
@@ -200,7 +200,7 @@ func lockReaperRuns(ctx context.Context, tx pgx.Tx, runs []string) error {
 }
 
 // reapHosts: a host without heartbeats is lost, and with it its live
-// placements and the snapshots only it held.
+// placements. The snapshots only it held are not: see reapLostCopies.
 func (s *Server) reapHosts(ctx context.Context) error {
 	var lost []string
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
@@ -279,7 +279,11 @@ func (s *Server) reapHosts(ctx context.Context) error {
 		if len(lost) == 0 {
 			return nil
 		}
-		if err := hostsGone(ctx, tx, lost); err != nil {
+		// Its copies of snapshots not uploaded yet are not written off yet:
+		// a host that misses heartbeats may only be unreachable, its upload
+		// still running (reapLostCopies). Uploaded ones no longer need it.
+		if _, err := tx.Exec(ctx, `UPDATE snapshots SET host_copy = false
+			WHERE host_id = ANY($1) AND host_copy AND uploaded`, lost); err != nil {
 			return err
 		}
 		// The events after every row: event streams come last (infraevents.go).
@@ -304,6 +308,30 @@ func (s *Server) reapHosts(ctx context.Context) error {
 		s.Kick()
 	}
 	return err
+}
+
+// reapLostCopies writes off the snapshot copies of hosts lost longer than
+// LostGrace: one not uploaded by then is unavailable. Until then a Run
+// resuming from one waits for its upload (pickHost): a host that only
+// missed heartbeats (a network blip, a runner restart, a slow upload) comes
+// back and finishes it. A terminated host's copies go at once
+// (terminateTx), and a provisioned host lost for LostGrace is terminated.
+func (s *Server) reapLostCopies(ctx context.Context) error {
+	return s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx, `SELECT h.id FROM hosts h
+			WHERE h.state = 'lost' AND h.lost_at < now() - $1::interval
+			  AND EXISTS (SELECT 1 FROM snapshots s WHERE s.host_id = h.id AND s.host_copy)
+			ORDER BY h.id`, interval(s.cfg.LostGrace))
+		if err != nil {
+			return err
+		}
+		hosts, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil || len(hosts) == 0 {
+			return err
+		}
+		s.log.Warn("lost hosts' snapshot copies written off", "hosts", hosts)
+		return hostsGone(ctx, tx, hosts)
+	})
 }
 
 // timedRuntimeSQL is the runtime (an interval) reapTimeouts holds Run r's
