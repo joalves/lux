@@ -152,6 +152,38 @@ snapshot locally. It then uploads it to S3 in the background, straight from
 the host, with presigned URLs luxd signs for it. Runners never hold S3
 credentials.
 
+### Live snapshots
+
+An exit snapshot is only as safe as its upload. A host lost before that
+finishes (a spot instance reclaimed at two minutes' notice, with a large
+workspace still exporting) loses the whole placement's work. So a running
+placement also takes **live snapshots**:
+
+- The runner exports the state volumes while the container runs, every
+  `snapshots.live_every` (luxd's setting, default 15 minutes), and early
+  when an agent's turn ends (at most every third of that interval). An
+  agent that has done nothing since the last one takes none. The export
+  does not pause the workload, so a file written during it may be caught
+  half-written; the agent's transcript is append-only, and git recovers
+  from an interrupted write.
+- The snapshot is reported (`snapshot.live` event) and uploaded at once,
+  then its local files are deleted. Only one is on the host at a time; none
+  is taken while the host is short of disk, or once the placement is
+  stopping (its exit snapshot follows).
+- Once uploaded, the newest live snapshot is the Run's snapshot, with the
+  agent session it held, until the placement's exit snapshot is recorded.
+  A Run whose host goes before then resumes from it: it loses the work
+  since that live snapshot, not everything since it was placed.
+- If the Run's snapshot was lost with its host before its upload finished,
+  the scheduler falls back to the Run's newest uploaded snapshot (a
+  `snapshot.fallback` event names both), rather than ending the Run `lost`.
+- By default only placements on spot hosts take them
+  (`snapshots.live_hosts = "spot"`; `"all"` for every host), and only Runs
+  resumed from their state (`resumePolicy` `auto` or `manual`; not
+  `restart`, `transient`, `never` or spot Runs). `lux snapshots` marks them
+  `live`. Each is a full copy of the state volumes in S3 until a newer one
+  supersedes it ([Which snapshots are kept](#which-snapshots-are-kept)).
+
 ### Which snapshots are kept
 
 Every snapshot is a full copy of the state volumes, so lux keeps only the
@@ -199,6 +231,12 @@ on every start, so it must be idempotent.
 - The adapter's **resume** path runs with the stored session id, when present.
   An agent reloads its conversation from its transcript on the restored volume.
   Without a session id, the files are restored but the agent starts fresh with its initial prompt.
+- If the restored volumes do not hold the session's transcript (restored
+  from an older snapshot than the session, or from none), Claude Code
+  starts a new session rather than failing: it is told its previous
+  session was interrupted, to inspect the repositories' git status, log and
+  branch, then to carry on with the original prompt. A `session.lost`
+  event says so, and the Run's session becomes the new one.
 - A resume must supply the Run's **secrets** again, because lux never stores
   secret values. This also means a resume can rotate credentials, add
   secrets and remove them ([Secrets](#secrets)).
@@ -430,7 +468,8 @@ If a host dies unannounced, the output of its live placement is lost along
 with its state. Everything before that placement is safe.
 
 Besides the agent's own messages, an agent Run's structured events include
-lux's: its session (`lux.session`), activity (`lux.activity`), each
+lux's: its session (`lux.session`, and `lux.session.lost` when a resumed
+one could not be restored), activity (`lux.activity`), each
 input's phases (`lux.input`, `lux.input.consumed`, `lux.input.failed`),
 warnings (`lux.warning`) and each compaction of the agent's context with
 its summary (`lux.compacted`); see [Adapters](adapters.md#compactions), and

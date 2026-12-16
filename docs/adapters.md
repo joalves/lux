@@ -260,7 +260,15 @@ Header values come from secrets and are never in the command line. See
   stdout.
 - **The session id.** It is stored on the Run and passed back on resume, so
   the conversation continues from its transcript on the restored state
-  volume.
+  volume. When that transcript is not there (the volumes were restored
+  from a snapshot older than the session, or from none, after a lost or
+  reclaimed host), `claude-code` does not pass `--resume`, which Claude
+  Code would refuse with `No conversation found` and exit 1. It starts a
+  new session instead, prompted to inspect the repositories (git status,
+  log, branch) and carry on with the original prompt, and records a
+  `lux.session.lost` event (`{sessionId, reason}`); luxd adds a
+  `session.lost` event to the Run and forgets that session, so the new one
+  becomes the Run's.
 - **Compactions.** When the agent compacts its context, one `lux.compacted`
   record says so, with the summary it replaced the context with (see
   [Compactions](#compactions)).
