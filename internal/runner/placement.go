@@ -77,8 +77,14 @@ type placement struct {
 	shimConn     net.Conn
 	shimEnc      *json.Encoder
 	done         chan struct{}
-	session      string      // latest session id the adapter reported
-	user         passwd.User // who the workload runs as
+	session      string // latest session id the adapter reported
+	sessionLost  bool   // the adapter could not resume the assigned one
+	// liveIdle and liveBusy carry the agent's activity to the live
+	// snapshot loop (livesnapshot.go); cancelLive ends the loop's work
+	// when a stop is requested. Set by supervise.
+	liveIdle, liveBusy chan struct{}
+	cancelLive         context.CancelFunc
+	user               passwd.User // who the workload runs as
 	// groups are the workload's supplementary gids from the image's
 	// /etc/group (imageGroups), recomputed on every placement.
 	groups []int
@@ -389,6 +395,7 @@ func (p *placement) restoreState() {
 	st := &runState{RunID: p.runID, TenantID: p.tenantID, Epoch: p.epoch, Phase: "assigned", Times: map[string]int64{}}
 	stored, _, _ := a.Spec.SplitSecrets()
 	st.Spec = &stored
+	st.LiveSnapshotSec = a.LiveSnapshotSec
 	if prev != nil {
 		st.VolumesSnapshot, st.VolumesEpoch = prev.VolumesSnapshot, prev.VolumesEpoch
 	}
@@ -688,18 +695,34 @@ func (p *placement) run(ctx context.Context) {
 // supervise follows a started container to its end: tails its output for
 // adapter events, waits for it to exit, then snapshots and reports.
 func (p *placement) supervise(ctx context.Context) {
+	// Live snapshots while the container runs, ended by its exit or a
+	// stop: the exit snapshot follows. Its channels are made before the
+	// tailer, which feeds them, starts.
+	liveCtx, stopLive := context.WithCancel(ctx)
+	defer stopLive()
+	p.mu.Lock()
+	p.liveIdle, p.liveBusy = make(chan struct{}, 1), make(chan struct{}, 1)
+	p.cancelLive = stopLive
+	stopping := p.stopWhy != ""
+	p.mu.Unlock()
+	if stopping {
+		stopLive()
+	}
 	exited := make(chan struct{})
 	tailDone := make(chan struct{})
 	go func() { defer close(tailDone); p.tailEvents(ctx, exited) }()
 	checkCtx, stopChecks := context.WithCancel(ctx)
 	defer stopChecks()
 	go p.checkServers(checkCtx)
+	liveDone := make(chan struct{})
+	go func() { defer close(liveDone); p.liveSnapshots(liveCtx) }()
 
 	ctr := p.container()
 	code, err := p.r.pm.Wait(ctx, ctr)
 	if err != nil {
 		p.logf("podman wait failed", "err", err)
 	}
+	stopLive()
 	p.mark("exited")
 	// Nothing on the Run's network any more: its rules and stub go (its
 	// bridge, until removed, falls to the fail-closed drop).
@@ -709,6 +732,7 @@ func (p *placement) supervise(ctx context.Context) {
 	// reads to its end and returns, so no final event is missed.
 	close(exited)
 	<-tailDone
+	<-liveDone
 
 	exit := p.readExit(code)
 	if st, err := p.r.pm.Inspect(ctx, ctr); err == nil && ranOutOfMemory(exit, st.OOMKilled) {
@@ -786,6 +810,10 @@ func (p *placement) finish(ctx context.Context, exit *exitRecord) {
 	}
 	if !snapshotReported {
 		p.collectCheckpoints(ctx)
+		// A live snapshot exported but not yet acknowledged when the
+		// container exited: reported now, so its files are uploaded and
+		// deleted rather than left on the host.
+		p.resendLive(ctx)
 	}
 	if !snapshotReported && !p.reportSnapshot(ctx, exportCtx, exit) {
 		return
@@ -1412,6 +1440,11 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 	if phase == "starting" && p.cancelStart != nil {
 		p.cancelStart()
 	}
+	// A live snapshot under way would compete with the exit snapshot for
+	// the disk: the exit snapshot is the newer state.
+	if p.cancelLive != nil {
+		p.cancelLive()
+	}
 	p.mu.Unlock()
 	p.wake()
 	if reason == stopSpotReclaim {
@@ -1549,6 +1582,7 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			p.mu.Unlock()
 			ae = &proto.AdapterEvent{SessionID: d.SessionID}
 		case proto.EvActivity:
+			p.noteActivity(d.Activity)
 			ae = &proto.AdapterEvent{Activity: d.Activity}
 		case proto.EvInputAck:
 			ae = &proto.AdapterEvent{InputAck: d.RequestID, InputPhase: d.Phase, InputError: d.Error, InputText: d.Text,
@@ -1559,6 +1593,17 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			ae = &proto.AdapterEvent{InputProgress: &proto.InputProgress{RequestID: d.RequestID, Phase: proto.InputFailed, Error: d.Error, Attachments: d.Attachments}}
 		case proto.EvSync:
 			p.onSyncRecord(ctx, ev.Data)
+		case proto.EvSessionLost:
+			// The session the placement was given is not resumed: the one
+			// the agent reports next is the Run's.
+			p.mu.Lock()
+			p.sessionLost = true
+			p.mu.Unlock()
+			var lost map[string]any
+			_ = json.Unmarshal(ev.Data, &lost)
+			go func() {
+				_ = p.reportRetrying(context.WithoutCancel(ctx), proto.RunEvent{Type: proto.RunEvSessionLost, Data: lost})
+			}()
 		case proto.EvSyncFallback:
 			// Off the tailer: bundling takes long, and records keep coming.
 			go p.onSyncFallback(ctx, ev.Data)
@@ -1906,36 +1951,12 @@ func (p *placement) snapshot(ctx, exportCtx context.Context) (result *proto.Snap
 		sd.Manifest.MoveStop = stop
 		rec.MoveStop = stop
 	}
-	vols := p.state.Volumes
-	if !exportVolumes {
-		vols = nil
-	}
-	for _, v := range vols {
-		if v.Kind != "state" {
-			continue
-		}
-		blobID := ids.New(ids.Blob)
-		volumeStarted := time.Now()
-		p.snapshotObservation(ctx, "snapshot.volume.started", map[string]any{
-			"snapshot_id": snapID, "volume": v.Name, "codec": "zstd", "level": "default", "concurrency": 1,
-		})
-		size, sum, stats, err := p.r.writeBlobStats(blobID, zstd.SpeedDefault, func(w io.Writer) error { return p.r.pm.VolumeExport(exportCtx, v.Volume, w) })
-		outcome, terminal := snapshotOutcome(err, exportCtx)
-		p.snapshotObservation(ctx, "snapshot.volume."+terminal, map[string]any{
-			"snapshot_id": snapID, "volume": v.Name, "codec": "zstd", "level": "default", "concurrency": 1,
-			"outcome": outcome, "elapsed_ms": time.Since(volumeStarted).Milliseconds(),
-			"raw_bytes": stats.rawBytes, "compressed_bytes": stats.compressedBytes,
-			"stream_ms": stats.stream.Milliseconds(), "finalize_ms": stats.finalize.Milliseconds(), "sync_ms": stats.sync.Milliseconds(),
-		})
+	if exportVolumes {
+		vols, uploads, err := p.exportStateVolumes(ctx, exportCtx, snapID, p.state.Volumes, false)
 		if err != nil {
-			// No record lists the blobs already written: nothing else removes them.
-			for _, up := range rec.Uploads {
-				os.Remove(up.Path)
-			}
-			return nil, fmt.Errorf("export %s: %w", v.Name, err)
+			return nil, err
 		}
-		sd.Manifest.Volumes = append(sd.Manifest.Volumes, proto.VolumeSnapshot{Name: v.Name, Path: v.Path, BlobID: blobID, Size: size, SHA256: sum})
-		rec.Uploads = append(rec.Uploads, pendingUpload{BlobID: blobID, Path: p.r.blobPath(blobID), Size: size})
+		sd.Manifest.Volumes, rec.Uploads = vols, uploads
 	}
 	// Output.
 	if path, err := p.outputPath(ctx, p.epoch); err == nil {
@@ -2005,11 +2026,12 @@ func snapshotOutcome(err error, exportCtx context.Context) (outcome, terminal st
 }
 
 // sessionID is the latest session id the adapter reported (seen by
-// tailEvents), or the one this placement resumed.
+// tailEvents), or the one this placement resumed, unless the adapter said
+// that one was lost.
 func (p *placement) sessionID() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.session == "" && p.assign != nil && p.assign.Resume != nil {
+	if p.session == "" && !p.sessionLost && p.assign != nil && p.assign.Resume != nil {
 		return p.assign.Resume.SessionID
 	}
 	return p.session

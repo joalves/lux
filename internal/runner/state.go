@@ -71,6 +71,9 @@ type runState struct {
 	ShimSyncModes bool `json:"shimSyncModes,omitempty"`
 	// LastExitAt, unix ms, for host-local TTL.
 	LastExitAt int64 `json:"lastExitAt,omitempty"`
+	// LiveSnapshotSec: the assignment's (live snapshots), kept for a
+	// placement re-adopted after a runner restart.
+	LiveSnapshotSec int64 `json:"liveSnapshotSec,omitempty"`
 }
 
 type volumeRef struct {
@@ -153,6 +156,10 @@ type snapshotRecord struct {
 	// id): the report, once its one blob is written.
 	Published  *proto.ArtifactPublished `json:"published,omitempty"`
 	Checkpoint *proto.CheckpointReady   `json:"checkpoint,omitempty"`
+	// Live, on a live snapshot's record (livesnapshot.go): its manifest,
+	// for the report sent again after a runner restart. Never the
+	// placement's final state; its files go once uploaded (Discard).
+	Live *proto.Manifest `json:"live,omitempty"`
 }
 
 type egressState struct {

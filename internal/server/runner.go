@@ -510,6 +510,13 @@ func (s *Server) applyReport(ctx context.Context, hostID string, f proto.Frame) 
 			kicked = true
 			refused, err = s.applySnapshotDone(ctx, tx, tenantID, hostID, f.RunID, f.Epoch, current, sd)
 			return err
+		case proto.MsgSnapshotLive:
+			var sl proto.SnapshotLive
+			if err := json.Unmarshal(f.Data, &sl); err != nil {
+				return err
+			}
+			refused, err = s.applySnapshotLive(ctx, tx, tenantID, hostID, f.RunID, f.Epoch, sl)
+			return err
 		case proto.MsgCheckpointReady:
 			var cp proto.CheckpointReady
 			if err := json.Unmarshal(f.Data, &cp); err != nil {
@@ -552,6 +559,14 @@ func (s *Server) applyReport(ctx context.Context, hostID string, f proto.Frame) 
 					return err
 				}
 				notifyHost = cmp.Or(h, notifyHost)
+			case proto.RunEvSessionLost:
+				// The lost session is no longer the Run's: a resume before
+				// the new one is reported starts afresh, not --resume.
+				lost, _ := ev.Data["sessionId"].(string)
+				if _, err := tx.Exec(ctx, `UPDATE runs SET session_id = '' WHERE id = $1 AND session_id = $2 AND $2 <> ''`,
+					f.RunID, lost); err != nil {
+					return err
+				}
 			case proto.EvServerState:
 				// The runner's own account, applied to the server's state:
 				// not stored as the event it came as.

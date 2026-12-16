@@ -302,7 +302,9 @@ func (s *Server) blobUploaded(ctx context.Context, b *runnerBlob) error {
 	var checkpointKeys []string
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		checkpointKeys = nil
-		if b.kind == "checkpoint" {
+		if b.kind == "checkpoint" || b.kind == "volume" {
+			// A volume's upload may make a live snapshot the Run's
+			// (promoteLiveSnapshot), which takes the Run's row first.
 			if _, err := tx.Exec(ctx, `SELECT id FROM runs WHERE id=$1 FOR UPDATE`, b.runID); err != nil {
 				return err
 			}
@@ -321,6 +323,11 @@ func (s *Server) blobUploaded(ctx context.Context, b *runnerBlob) error {
 		}
 		if err := markUploaded(ctx, tx, b.runID, b.epoch); err != nil {
 			return err
+		}
+		if b.kind == "volume" {
+			if _, err := promoteLiveSnapshot(ctx, tx, b.runID, b.epoch); err != nil {
+				return err
+			}
 		}
 		// Only the upload that moved the blob to s3 adds the event, and
 		// last: event streams come after every row lock.

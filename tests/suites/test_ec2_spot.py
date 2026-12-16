@@ -1,5 +1,8 @@
 """EC2 pools, spot instances: an interruption notice moves the host's Runs
-to another host, in time, even when a stop is already under way."""
+to another host, in time, even when a stop is already under way; a host
+lost before its exit snapshot is uploaded costs only the work since the
+last live snapshot, and an agent session that cannot be restored starts
+afresh rather than failing."""
 
 from __future__ import annotations
 
@@ -7,7 +10,7 @@ import json
 
 import pytest
 
-from conftest import fake_only, generic
+from conftest import AGENT_VOLUMES, FAKE_EC2_TIMERS, fake_only, generic
 from ec2_helpers import _clean, pool  # noqa: F401 (_clean is an autouse fixture)
 from env import ALPINE_IMAGE, wait_until
 
@@ -145,4 +148,96 @@ def test_a_non_preemptible_pool_launches_on_demand_for_a_non_preemptible_run(lux
     r = lux.run("pools", "set", "burst", "--provider", "ec2", "--max", "1", "--preemptible=true",
                 "--template", json.dumps(ec2.template), check=False)
     assert r.returncode == 4 and "before making it preemptible" in r.stderr, (r.returncode, r.stderr)
+    lux.run("terminate", run_id, "--wait")
+
+
+def _restart_luxd(env, ec2, live_every: str):
+    """luxd as the ec2 fixture starts it, taking live snapshots every
+    live_every ("0s": none)."""
+    fake_only(ec2)
+    env.stop_luxd()
+    env.start_luxd(LUX_EC2_ENDPOINT=ec2.url, AWS_ACCESS_KEY_ID="fake", AWS_SECRET_ACCESS_KEY="fake",
+                   AWS_REGION="us-east-1", LUX_LIVE_SNAPSHOT_EVERY=live_every, **FAKE_EC2_TIMERS)
+    return ec2
+
+
+@pytest.fixture
+def live_snapshots(env, ec2):
+    return _restart_luxd(env, ec2, "2s")
+
+
+@pytest.fixture
+def no_live_snapshots(env, ec2):
+    return _restart_luxd(env, ec2, "0s")
+
+
+def claude_on_spot(fake_image: str, prompt: str) -> dict:
+    """A Claude Code Run (lux-fake speaking its protocol) on the burst pool."""
+    return {
+        "image": {"ref": fake_image},
+        "workload": {"adapter": "claude-code", "prompt": prompt, "workdir": "/workspace",
+                     "command": ["lux-fake"]},
+        "volumes": [dict(v) for v in AGENT_VOLUMES],
+        "placement": {"pool": "burst"},
+    }
+
+
+def test_a_spot_host_lost_without_notice_resumes_from_its_live_snapshot(lux, live_snapshots, fake_image):
+    """The worst case of a reclaim: the instance goes before any exit
+    snapshot is taken. A Claude Code Run on a spot host took live snapshots
+    while it ran, so its next placement restores the newest one: its files
+    and its conversation (the agent answers from its history), not empty
+    volumes and a session it cannot resume."""
+    ec2 = live_snapshots
+    pool(lux, ec2, spot=True, max=2)
+    run_id = lux.submit(claude_on_spot(fake_image, "write /workspace/word.txt PINEAPPLE\necho first"))
+    first = lux.wait_activity(run_id, "idle", timeout=120)
+    (inst,) = ec2.running()
+    assert inst["market"] == "spot", inst
+    # A live snapshot of the finished turn reaches S3, and is the Run's.
+    live = wait_until(lambda: [s for s in lux.json("snapshots", run_id) if s.get("live") and s["uploaded"]],
+                      30, 0.5, "no live snapshot uploaded")
+    assert lux.events(run_id, "snapshot.live"), "no snapshot.live event"
+    wait_until(lambda: lux.get(run_id).get("snapshotId") == live[-1]["id"], 10, 0.3, "the live snapshot is not the Run's")
+
+    # Gone without a notice: no stop, no exit snapshot. The Run is lost;
+    # resumed, it restores the live snapshot on a new instance.
+    ec2.kill(inst["id"])
+    lux.wait_state(run_id, "lost", timeout=90)
+    since = lux.records(run_id)[-1]["cursor"]
+    lux.run("resume", run_id, "--input", "history")
+    wait_until(lambda: "PINEAPPLE" in lux.logs(run_id, "--since", since).upper(), 120, 1,
+               "the resumed session did not remember its conversation")
+    run = lux.get(run_id)
+    assert len(run["placements"]) == 2 and run["placements"][0]["hostName"] != run["placements"][1]["hostName"], run
+    assert run["sessionId"] == first["sessionId"], "the conversation restarted instead of continuing"
+    assert not lux.events(run_id, "session.lost"), "the session was restored, yet reported lost"
+    lux.run("terminate", run_id, "--wait")
+
+
+def test_a_lost_claude_session_starts_afresh_instead_of_failing(lux, no_live_snapshots, fake_image):
+    """A Claude Code Run resumed with a session whose transcript the
+    restored volumes do not hold (no snapshot reached S3: its host went
+    first) does not exit 1 on `claude --resume`: a new session starts with
+    a recovery note and the original prompt, and session.lost says so."""
+    ec2 = no_live_snapshots
+    pool(lux, ec2, spot=True, max=2)
+    run_id = lux.submit(claude_on_spot(fake_image, "echo first"))
+    first = lux.wait_activity(run_id, "idle", timeout=120)
+    (inst,) = ec2.running()
+    ec2.kill(inst["id"])
+    lux.wait_state(run_id, "lost", timeout=90)
+    lux.run("resume", run_id)
+    wait_until(lambda: lux.get(run_id).get("sessionId") not in (None, "", first["sessionId"]), 120, 0.5, "no new session")
+    lux.wait_activity(run_id, "idle", timeout=60)
+    run = lux.get(run_id)
+    assert run["state"] == "running", run
+    lost = lux.events(run_id, "session.lost")
+    assert lost and lost[0]["data"]["sessionId"] == first["sessionId"], lost
+    # The new session was told what happened, then given the task again.
+    since = lux.records(run_id)[-1]["cursor"]
+    lux.run("steer", run_id, "history")
+    wait_until(lambda: "history:" in lux.logs(run_id, "--since", since), 60, 0.5, "no history")
+    out = lux.logs(run_id, "--since", since)
+    assert "previous session was interrupted" in out and "echo first" in out, out
     lux.run("terminate", run_id, "--wait")

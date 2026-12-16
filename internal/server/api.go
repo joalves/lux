@@ -2542,6 +2542,7 @@ type Snapshot struct {
 	Available bool           `json:"available"`
 	OnHost    string         `json:"onHost,omitempty"`
 	Uploaded  bool           `json:"uploaded"`
+	Live      bool           `json:"live,omitempty" doc:"Taken while the Run was running (a live snapshot), not when its placement stopped: a restore point if its host is lost before the stop's snapshot is uploaded."`
 	CreatedAt time.Time      `json:"createdAt"`
 }
 
@@ -2559,15 +2560,15 @@ func (s *Server) listSnapshots(ctx context.Context, in *RunPath) (*listSnapshots
 			return err
 		}
 		rows, err := tx.Query(ctx, `SELECT s.id, s.epoch, s.manifest, s.available,
-				CASE WHEN s.host_copy THEN coalesce(h.name, '') ELSE '' END, s.uploaded, s.created_at
-			FROM snapshots s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.run_id = $1 ORDER BY s.epoch`, in.ID)
+				CASE WHEN s.host_copy THEN coalesce(h.name, '') ELSE '' END, s.uploaded, s.live, s.created_at
+			FROM snapshots s LEFT JOIN hosts h ON h.id = s.host_id WHERE s.run_id = $1 ORDER BY s.epoch, s.created_at`, in.ID)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var sn Snapshot
-			if err := rows.Scan(&sn.ID, &sn.Epoch, &sn.Manifest, &sn.Available, &sn.OnHost, &sn.Uploaded, &sn.CreatedAt); err != nil {
+			if err := rows.Scan(&sn.ID, &sn.Epoch, &sn.Manifest, &sn.Available, &sn.OnHost, &sn.Uploaded, &sn.Live, &sn.CreatedAt); err != nil {
 				return err
 			}
 			out = append(out, sn)

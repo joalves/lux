@@ -201,6 +201,9 @@ func (a *app) snapshotsCmd() *cobra.Command {
 				if !s.Available {
 					where = []string{"unavailable"}
 				}
+				if s.Live {
+					where = append(where, "live")
+				}
 				rows = append(rows, []string{s.ID, fmt.Sprint(s.Epoch), spec.BytesText(size), strings.Join(where, ", "), ago(&s.CreatedAt)})
 			}
 			a.table("ID\tEPOCH\tSIZE\tWHERE\tCREATED", rows)

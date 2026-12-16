@@ -201,6 +201,10 @@ func badConfigs(dbURL, s3URL string) []struct {
 			"s3.access_key and s3.secret_key (LUX_S3_ACCESS_KEY, LUX_S3_SECRET_KEY): set both or neither"},
 		{"ec2.no_capacity_retry_after negative", valid, []string{"LUX_EC2_NO_CAPACITY_RETRY_AFTER=-1s"},
 			"configuration: ec2.no_capacity_retry_after (LUX_EC2_NO_CAPACITY_RETRY_AFTER) must not be negative"},
+		{"snapshots.live_every too short", valid, []string{"LUX_LIVE_SNAPSHOT_EVERY=500ms"},
+			"configuration: snapshots.live_every (LUX_LIVE_SNAPSHOT_EVERY) must be 0 (off) or at least 1s"},
+		{"snapshots.live_hosts unknown", valid, []string{"LUX_LIVE_SNAPSHOT_HOSTS=on-demand"},
+			`configuration: snapshots.live_hosts (LUX_LIVE_SNAPSHOT_HOSTS) "on-demand": want spot or all`},
 	}
 }
 

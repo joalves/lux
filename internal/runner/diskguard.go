@@ -540,7 +540,7 @@ func heldInS3(st *runState, records map[string]*snapshotRecord) bool {
 			// to the stop reason below (a failed move export stays held).
 			found := false
 			for _, rec := range records {
-				if rec.RunID == st.RunID && rec.Epoch == st.Epoch && rec.Published == nil && rec.Checkpoint == nil {
+				if rec.RunID == st.RunID && rec.Epoch == st.Epoch && rec.Published == nil && rec.Checkpoint == nil && rec.Live == nil {
 					if rec.MoveStop != "" {
 						return false
 					}

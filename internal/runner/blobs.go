@@ -282,8 +282,9 @@ func allUploaded(rec *snapshotRecord) bool {
 // markReported records that luxd has a snapshot's report; and so an
 // earlier snapshot record of the same placement (same epoch: a restarted
 // runner finished it again), whose report went through before the runner
-// could mark it. Other placements' records, and published artifacts'
-// (reported on their own), are theirs alone.
+// could mark it. Other placements' records, and published artifacts',
+// checkpoints' and live snapshots' (reported on their own), are theirs
+// alone.
 func (r *Runner) markReported(snapID string) {
 	var runID string
 	var epoch int
@@ -292,7 +293,7 @@ func (r *Runner) markReported(snapID string) {
 		runID, epoch = rec.RunID, rec.Epoch
 	})
 	for id, rec := range r.snapshotRecords() {
-		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.RunID == runID && rec.Epoch == epoch {
+		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.Live == nil && rec.RunID == runID && rec.Epoch == epoch {
 			r.updateRecord(id, func(rec *snapshotRecord) { rec.Reported = true })
 		}
 	}
@@ -488,7 +489,7 @@ func (r *Runner) readopt(ctx context.Context) {
 		}
 		// No assignment after a restart: the spec it had, without secrets.
 		if st.Spec != nil {
-			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec}
+			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec, LiveSnapshotSec: st.LiveSnapshotSec}
 		}
 		// A state written before the container id was recorded: the Run's
 		// name, which nothing else on this host holds before readopt ends.

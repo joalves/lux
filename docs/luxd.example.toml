@@ -88,6 +88,14 @@ pricing_endpoint = ""              # LUX_PRICING_ENDPOINT (tests)
 every = "1h"                       # LUX_MARKET_EVERY: how often each candidate type is sampled; "0s" is off
 candidates = []                    # LUX_MARKET_CANDIDATES (comma-separated): sampled for every pool besides its template's types
 
+[snapshots]
+# Live snapshots: a running placement's state volumes are snapshotted and
+# uploaded every live_every (and after an agent's turn ends, at most that
+# often), so a Run whose host is lost before its exit snapshot is uploaded
+# (a spot reclaim) resumes from the newest one (docs/concepts.md#live-snapshots).
+live_every = "15m"                 # LUX_LIVE_SNAPSHOT_EVERY: "0s" is off; each is a full copy of the state volumes
+live_hosts = "spot"                # LUX_LIVE_SNAPSHOT_HOSTS: "spot" (placements on spot hosts) or "all"
+
 [ec2]
 endpoint = ""                      # LUX_EC2_ENDPOINT (tests)
 # Skip a candidate (region, type, launch template, subnet, market) EC2 had no

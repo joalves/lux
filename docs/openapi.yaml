@@ -4308,6 +4308,9 @@ components:
           type: integer
         id:
           type: string
+        live:
+          description: "Taken while the Run was running (a live snapshot), not when its placement stopped: a restore point if its host is lost before the stop's snapshot is uploaded."
+          type: boolean
         manifest:
           $ref: "#/components/schemas/Manifest"
         onHost:

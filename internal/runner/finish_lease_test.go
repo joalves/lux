@@ -56,6 +56,8 @@ type finishFixture struct {
 	holdObservation string
 	// uploaded: the blob ids PUT to the fake luxd (serveUploads).
 	uploaded []string
+	// refuse: report types the fake luxd acks as refused.
+	refuse map[string]bool
 }
 
 func newFinishFixture(t *testing.T) *finishFixture {
@@ -155,8 +157,13 @@ esac
 					_, err = os.Stat(bin + ".vol." + volumeName("run1", "data"))
 					f.volAtStatus = append(f.volAtStatus, err == nil)
 				}
+				refused := f.refuse[fr.Type]
 				f.mu.Unlock()
-				r.conn.dispatch(ctx, proto.Frame{Type: proto.MsgAck, ID: fr.ID})
+				var ack []byte
+				if refused {
+					ack = proto.Marshal(proto.Ack{Refused: true})
+				}
+				r.conn.dispatch(ctx, proto.Frame{Type: proto.MsgAck, ID: fr.ID, Data: ack})
 			}
 			time.Sleep(time.Millisecond)
 		}

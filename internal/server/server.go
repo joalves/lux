@@ -109,6 +109,12 @@ type Config struct {
 	// Registry: pull credentials minted for the operator's registry
 	// (registry.go); Host "" is off.
 	Registry RegistryConfig
+	// LiveSnapshotEvery is how often a running placement's state volumes
+	// are snapshotted and uploaded (livesnapshot.go); 0 is never.
+	LiveSnapshotEvery time.Duration
+	// LiveSnapshotHosts: which placements take live snapshots,
+	// LiveSnapshotsOnSpot ("" too) or LiveSnapshotsOnAll.
+	LiveSnapshotHosts string
 }
 
 // PreviewConfig is the preview listener's ([preview]).

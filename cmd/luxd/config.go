@@ -122,6 +122,15 @@ type config struct {
 		// template's; in the environment, comma-separated.
 		Candidates []string `toml:"candidates" env:"LUX_MARKET_CANDIDATES"`
 	} `toml:"market"`
+	// Snapshots: live snapshots of running placements
+	// (docs/concepts.md#live-snapshots).
+	Snapshots struct {
+		// LiveEvery: how often a running placement's state volumes are
+		// snapshotted and uploaded; 0 is never.
+		LiveEvery duration `toml:"live_every" env:"LUX_LIVE_SNAPSHOT_EVERY"`
+		// LiveHosts: "spot" (placements on spot hosts) or "all".
+		LiveHosts string `toml:"live_hosts" env:"LUX_LIVE_SNAPSHOT_HOSTS"`
+	} `toml:"snapshots"`
 	EC2 struct {
 		Endpoint string `toml:"endpoint" env:"LUX_EC2_ENDPOINT"`
 		// NoCapacityRetryAfter: how long a candidate (region, instance
@@ -276,6 +285,8 @@ func defaultConfig() config {
 	c.OutdatedDrainPercent = server.DefaultOutdatedDrainPercent
 	c.EC2.NoCapacityRetryAfter.Duration = ec2.DefaultNoCapacityRetryAfter
 	c.Market.Every.Duration = server.DefaultMarketEvery
+	c.Snapshots.LiveEvery.Duration = server.DefaultLiveSnapshotEvery
+	c.Snapshots.LiveHosts = server.LiveSnapshotsOnSpot
 	d := spec.BuiltinDefaults
 	c.Defaults.CPUs, c.Defaults.Memory.Bytes, c.Defaults.Disk.Bytes, c.Defaults.Pids = d.CPUs, d.Memory, d.Disk, d.Pids
 	c.Defaults.DiskGrace.Duration = d.DiskGrace
@@ -637,6 +648,12 @@ func (c config) check() error {
 	}
 	if c.Market.Every.Duration < 0 {
 		problems = append(problems, "market.every (LUX_MARKET_EVERY) must not be negative")
+	}
+	if d := c.Snapshots.LiveEvery.Duration; d < 0 || d > 0 && d < time.Second {
+		problems = append(problems, "snapshots.live_every (LUX_LIVE_SNAPSHOT_EVERY) must be 0 (off) or at least 1s")
+	}
+	if h := c.Snapshots.LiveHosts; h != server.LiveSnapshotsOnSpot && h != server.LiveSnapshotsOnAll {
+		problems = append(problems, fmt.Sprintf("snapshots.live_hosts (LUX_LIVE_SNAPSHOT_HOSTS) %q: want spot or all", h))
 	}
 	for _, it := range c.Market.Candidates {
 		if !validInstanceType(it) {
