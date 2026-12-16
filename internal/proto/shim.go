@@ -237,6 +237,11 @@ const (
 	EvStop         = "lux.stop"       // {"reason"}
 	EvBeforeStop   = "lux.beforeStop" // {"phase": "start"|"done", "exitCode", "timedOut"}
 	EvWarning      = "lux.warning"    // {"message"}
+	// EvSessionLost: the agent's session could not be resumed (its state
+	// is not in what was restored), so a new one started, told so with
+	// the original prompt: {"sessionId", "reason"}. The runner reports it
+	// as the Run's session.lost event.
+	EvSessionLost = "lux.session.lost"
 	// EvCompacted: the agent compacted its conversation, once per
 	// compaction: {"sessionId", "trigger": "auto"|"manual"|"overflow"|"",
 	// "preTokens"?, "postTokens"?, "summary"?, "summaryTruncated"?}. summary

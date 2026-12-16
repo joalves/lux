@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -56,9 +57,36 @@ type Claude struct {
 	stopping bool
 	// resent: how often each request id's line was written again.
 	resent map[string]int
+	// configDir is where Claude Code keeps its state in the workload
+	// (CLAUDE_CONFIG_DIR, else $HOME/.claude), from WorkloadEnv; "" when
+	// unknown. lost: the session Command did not resume, as its transcript
+	// is not there (the restored state predates it, or there was none).
+	configDir string
+	lost      string
 }
 
 func NewClaude() *Claude { return &Claude{} }
+
+// WorkloadEnv learns where Claude Code keeps its transcripts, before
+// Command: CLAUDE_CONFIG_DIR, else $HOME/.claude. The last value of a key
+// wins, as it does for the process.
+func (c *Claude) WorkloadEnv(env []string) {
+	var home, dir string
+	for _, kv := range env {
+		switch k, v, _ := strings.Cut(kv, "="); k {
+		case "HOME":
+			home = v
+		case "CLAUDE_CONFIG_DIR":
+			dir = v
+		}
+	}
+	if dir == "" && home != "" {
+		dir = filepath.Join(home, ".claude")
+	}
+	c.mu.Lock()
+	c.configDir = dir
+	c.mu.Unlock()
+}
 
 func (c *Claude) Command(cfg proto.ShimConfig) ([]string, error) {
 	if cfg.Resume && len(cfg.ResumeCommand) > 0 {
@@ -70,13 +98,55 @@ func (c *Claude) Command(cfg proto.ShimConfig) ([]string, error) {
 	}
 	argv := append(slices.Clone(base), "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
 	if cfg.Resume && cfg.SessionID != "" {
-		argv = append(argv, "--resume", cfg.SessionID)
+		// Claude Code exits 1 ("No conversation found") on --resume of a
+		// session it has no transcript of: a new session starts instead,
+		// told what happened (Run).
+		if c.transcriptMissing(cfg.SessionID) {
+			c.mu.Lock()
+			c.lost = cfg.SessionID
+			c.mu.Unlock()
+		} else {
+			argv = append(argv, "--resume", cfg.SessionID)
+		}
 	}
 	// Added to the user's own MCP config (no --strict-mcp-config).
 	if len(cfg.MCPServers) > 0 {
 		argv = append(argv, "--mcp-config", claudeMCPConfig)
 	}
 	return argv, nil
+}
+
+// transcriptMissing: Claude Code has no transcript of session id under its
+// projects directory (<configDir>/projects/<cwd as a name>/<id>.jsonl, in
+// any project). False when that cannot be told: no known directory, or an
+// id that is not a plain file name, which is then resumed as before.
+func (c *Claude) transcriptMissing(id string) bool {
+	c.mu.Lock()
+	dir := c.configDir
+	c.mu.Unlock()
+	if dir == "" || id == "." || id == ".." || strings.ContainsAny(id, `/\*?[`) {
+		return false
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "projects", "*", id+".jsonl"))
+	return err == nil && len(matches) == 0
+}
+
+// recoveryRequestID is the request id of the prompt a new session starts
+// with when the previous one could not be resumed: one per placement.
+func recoveryRequestID(epoch int) string { return fmt.Sprintf("recovery-%d", epoch) }
+
+// recoveryPrompt is what a new session is told when the Run's previous
+// session could not be resumed: what happened, to look at the workspace
+// first, and the Run's original prompt.
+func recoveryPrompt(prompt string) string {
+	note := "[lux] Your previous session was interrupted (its host was lost or reclaimed) and its conversation " +
+		"could not be restored, so this is a new session in the same workspace. Before you go on, find out what " +
+		"was already done: inspect each repository's git status, git log and current branch, and any work in progress " +
+		"(a stale .git/index.lock the interruption left behind can be removed)."
+	if strings.TrimSpace(prompt) == "" {
+		return note + " Then wait for instructions."
+	}
+	return note + " Then carry on with the original task from where it was left.\n\nThe original task:\n\n" + prompt
 }
 
 // claudeMCPConfig is the --mcp-config file: on the secrets tmpfs, as it
@@ -106,11 +176,21 @@ func (c *Claude) Run(ctx context.Context, p *Process, cfg proto.ShimConfig, sink
 	c.proc, c.sink = p, sink
 	queued := c.queue
 	c.queue = nil
+	lost := c.lost
 	c.mu.Unlock()
 
 	go pump(p.Stderr, sink.Stderr)
 	prompted := !cfg.AgentResume() && (cfg.Prompt != "" || len(cfg.PromptAttachments) > 0)
-	if prompted {
+	switch {
+	case lost != "":
+		// The session is gone, not the Run: a new one is told so, with the
+		// original prompt (its images went with the first placement).
+		sink.Event(proto.EvWarning, map[string]any{"message": "claude: no transcript of session " + lost +
+			" in the restored state; starting a new session with the original prompt"})
+		sink.Event(proto.EvSessionLost, map[string]any{"sessionId": lost, "reason": "no transcript in the restored state"})
+		c.send(proto.Input{RequestID: recoveryRequestID(cfg.Epoch), Text: recoveryPrompt(cfg.Prompt)})
+		prompted = true
+	case prompted:
 		c.send(proto.Input{RequestID: "prompt", Text: cfg.Prompt, Attachments: cfg.PromptAttachments})
 	}
 	cfg.PromptAttachments = nil // c.sent holds them while they are needed

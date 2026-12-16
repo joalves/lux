@@ -12,7 +12,8 @@
 //	lux-fake app <port> <checkout> <counter>   a preview's hello world (app.go)
 //
 // It keeps its conversation in a transcript under
-// $HOME/.lux-fake/<session>.jsonl and resumes from it.
+// $HOME/.lux-fake/<session>.jsonl and resumes from it; in stream-json mode,
+// where Claude Code keeps its own (claudeProjectDir).
 //
 // Each prompt is a script, one command per line:
 //
@@ -107,9 +108,12 @@ type agent struct {
 	out     *json.Encoder
 	session string
 	cwd     string
-	cancel  chan struct{} // the running turn's; nil when idle
-	steer   []prompt      // extra prompts for the running turn
-	emit    func(text string)
+	// dir holds the transcripts: transcriptDir(), or Claude Code's
+	// projects directory in stream-json mode (claudeProjectDir).
+	dir    string
+	cancel chan struct{} // the running turn's; nil when idle
+	steer  []prompt      // extra prompts for the running turn
+	emit   func(text string)
 	// read reports a prompt entering the model's context, as the protocol
 	// does (Codex's userMessage item, Claude Code's command_lifecycle
 	// started): at the turn's start, and for a steer at the next step.
@@ -175,7 +179,7 @@ func (a *agent) see(p prompt) {
 }
 
 func newAgent() *agent {
-	a := &agent{out: json.NewEncoder(os.Stdout), cwd: ".", read: func(prompt) {}}
+	a := &agent{out: json.NewEncoder(os.Stdout), cwd: ".", dir: transcriptDir(), read: func(prompt) {}}
 	if wd, err := os.Getwd(); err == nil {
 		a.cwd = wd
 	}
@@ -193,7 +197,25 @@ func (a *agent) send(v any) {
 
 func transcriptDir() string { return filepath.Join(os.Getenv("HOME"), ".lux-fake") }
 
-func (a *agent) transcript() string { return filepath.Join(transcriptDir(), a.session+".jsonl") }
+// claudeProjectDir is where Claude Code keeps the transcripts of sessions
+// run in cwd: $CLAUDE_CONFIG_DIR (else ~/.claude)/projects/<cwd, each
+// character other than a letter or digit made ->. The stream-json mode
+// keeps its own there, so lux sees them where it would see Claude Code's.
+func claudeProjectDir(cwd string) string {
+	base := os.Getenv("CLAUDE_CONFIG_DIR")
+	if base == "" {
+		base = filepath.Join(os.Getenv("HOME"), ".claude")
+	}
+	name := []byte(cwd)
+	for i, c := range name {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9') {
+			name[i] = '-'
+		}
+	}
+	return filepath.Join(base, "projects", string(name))
+}
+
+func (a *agent) transcript() string { return filepath.Join(a.dir, a.session+".jsonl") }
 
 func (a *agent) newSession() {
 	a.session = fmt.Sprintf("fake-%d", time.Now().UnixNano())
@@ -202,7 +224,7 @@ func (a *agent) newSession() {
 
 // loadSession continues a conversation from its transcript.
 func (a *agent) loadSession(id string) error {
-	if _, err := os.Stat(filepath.Join(transcriptDir(), id+".jsonl")); err != nil {
+	if _, err := os.Stat(filepath.Join(a.dir, id+".jsonl")); err != nil {
 		return fmt.Errorf("no conversation found with session id %s", id)
 	}
 	a.session = id
@@ -213,7 +235,7 @@ func (a *agent) loadSession(id string) error {
 func (a *agent) record(role, text string) { a.recordEntry(entry{Role: role, Text: text}) }
 
 func (a *agent) recordEntry(e entry) {
-	_ = os.MkdirAll(transcriptDir(), 0o755)
+	_ = os.MkdirAll(a.dir, 0o755)
 	f, err := os.OpenFile(a.transcript(), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
@@ -751,6 +773,7 @@ func acp() {
 // finish before it exits, as the real CLI does in -p mode.
 func streamJSON() {
 	a := newAgent()
+	a.dir = claudeProjectDir(a.cwd)
 	a.finalStepEndsTurn = true
 	lifecycle := func(p prompt, state string) {
 		if p.id != "" {
