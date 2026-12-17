@@ -30,6 +30,7 @@ type RunSpec struct {
 	Workload  Workload          `json:"workload" yaml:"workload"`
 	Init      *Init             `json:"init,omitempty" yaml:"init,omitempty"`
 	Env       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Registry  *Registry         `json:"registry,omitempty" yaml:"registry,omitempty" doc:"Registry repository access granted to the Run by its integration (docs/runspec.md#registry-access). Not stored in the spec: GET /v1/runs/{id} shows it as registryAccess."`
 	Secrets   []Secret          `json:"secrets,omitempty" yaml:"secrets,omitempty"`
 	Git       *Git              `json:"git,omitempty" yaml:"git,omitempty"`
 	Volumes   []Volume          `json:"volumes,omitempty" yaml:"volumes,omitempty"`
@@ -706,6 +707,21 @@ func (s *RunSpec) Normalize(d Defaults) error {
 		}
 		if strings.HasPrefix(k, "LUX_") {
 			fail("env: %q: the LUX_ prefix is reserved", k)
+		}
+	}
+
+	if s.Registry != nil {
+		if s.Registry.Access == nil {
+			fail("registry.access is required in registry")
+		} else {
+			canon, problems := s.Registry.Access.Canonical("registry.access")
+			if len(problems) == 0 {
+				problems = canon.PushOutsideRead("registry.access")
+			}
+			errs = append(errs, problems...)
+			if len(problems) == 0 {
+				s.Registry.Access = &canon
+			}
 		}
 	}
 

@@ -25,6 +25,24 @@ type RegistryConfig struct {
 	Grants []RegistryGrant
 	// Source is the provider that mints the tokens (registry_ecr.go).
 	Source RegistryTokenSource
+	// Region is [registry.ecr].region; Integrations, each integration's
+	// ceiling on what its Runs' registry.access may ask for. None: Runs
+	// with registry.access are refused.
+	Region       string
+	Integrations []RegistryIntegration
+}
+
+// RegistryIntegration is one [registry.integrations.<name>]: the most a
+// service account's Runs may be granted, under its repository prefix.
+type RegistryIntegration struct {
+	Name string
+	// ServiceAccountID: ids are unique across tenants, and a key's
+	// tenant is its account's (authKey), so it names the tenant too.
+	ServiceAccountID string
+	RepoPrefix       string
+	ContainerRoleARN string
+	// Ceiling: canonical lists.
+	Ceiling spec.RegistryAccess
 }
 
 // RegistryGrant lets Tenants (ids, or "*" for every tenant) pull Owner's

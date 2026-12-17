@@ -114,6 +114,18 @@ no_capacity_retry_after = "30s"    # LUX_EC2_NO_CAPACITY_RETRY_AFTER
 # [[registry.grants]]
 # owner = "acme"                     # the repositories <host>/acme/...; lowercase, digits, . _ -
 # tenants = ["*"]                    # tenant ids, or "*" for every tenant (the default)
+#
+# Optional: registry access ceilings (docs/operations.md#registry-access-ceilings),
+# one per service account. Validated and recorded only; nothing is minted
+# for them. Need provider "ecr", host and [registry.ecr] region; grants and
+# pull_role_arn only for the pull credentials above. aws partition only.
+# LUX_REGISTRY_INTEGRATIONS replaces the whole table with a JSON object.
+# [registry.integrations.lux-gha]    # the name: lowercase, digits, _ -; no '.'
+# service_account_id = "sa_..."      # matched on the authenticated key's account
+# repo_prefix = "lux-gha/acme"       # paths are <host>/<repo_prefix>/<path>
+# read = ["base/*", "acme/*"]        # the most a Run may read (required; [] allowed)
+# push = ["acme/*"]                  # the most a Run may push; within read
+# container_role_arn = "arn:aws:iam::<account>:role/<name>"  # the registry host's account
 
 [console]
 # How the web console signs people in (docs/operators.md#signing-in):

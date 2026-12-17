@@ -10,6 +10,7 @@ type (
 	Placement        = apitypes.Placement
 	RunUsage         = apitypes.RunUsage
 	RunSubmitter     = apitypes.RunSubmitter
+	RunRegistry      = apitypes.RunRegistry
 	Owner            = apitypes.Owner
 	SubmitAnswer     = apitypes.SubmitAnswer
 	AdmissionBlocker = apitypes.AdmissionBlocker

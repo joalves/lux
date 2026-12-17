@@ -75,6 +75,7 @@ type Run struct {
 	Owner       *Owner        `json:"owner,omitempty" doc:"Who owns the Run: the person or service account that submitted it. Members act on their own Runs and their service accounts'; admins on all. Absent: no owner (submitted with a platform key, or before luxd recorded it)."`
 	SubmittedBy *RunSubmitter `json:"submittedBy,omitempty" doc:"On GET /v1/runs/{id}: who submitted it, the API key or the person signed in. Absent for Runs submitted before luxd recorded it."`
 	Cost        *RunCostBrief `json:"cost,omitempty" doc:"In GET /v1/runs only: the totals per currency and the status of GET /v1/runs/{id}/cost."`
+	Registry    *RunRegistry  `json:"registryAccess,omitempty" doc:"The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."`
 	Sizing      *RunSizing    `json:"sizing,omitempty" doc:"On a shaped pool: what its submit asked for in resources and the size it has. Absent for a Run submitted to and still in an unshaped pool."`
 }
 
@@ -159,6 +160,14 @@ type Owner struct {
 	ID    string `json:"id"`
 	Name  string `json:"name"`
 	Email string `json:"email,omitempty"`
+}
+
+// RunRegistry is a Run's recorded registry grant. It holds no credential.
+type RunRegistry struct {
+	Read             []string `json:"read" doc:"Canonical: sorted, deduplicated, without entries another subsumes."`
+	Push             []string `json:"push"`
+	Revision         int      `json:"revision" doc:"0 as submitted; a later re-scope raises it."`
+	ServiceAccountID string   `json:"serviceAccountId" doc:"The integration's service account that submitted it; never changes."`
 }
 
 type RunSubmitter struct {

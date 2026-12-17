@@ -689,6 +689,80 @@ image:
 - A Run whose tenant has no grant, or whose host's `lux-runner` predates
   this feature, gets no token.
 
+### Registry access
+
+`registry.access` asks for access to repositories of the operator's
+registry beyond pulling the Run's own image: the paths an integration
+(a CI bridge, a bot) needs its Run to read and push.
+
+> **Recorded and validated only.** luxd checks the request and records it
+> with the Run. No credential reaches the container, the runner or the
+> workload yet, and no AWS role is assumed: that is a later release. A Run
+> must not rely on it to pull or push today.
+
+```yaml
+registry:
+  access:
+    read: [base/*, widgets/*]
+    push: [widgets/cache/feature-x]
+```
+
+- **Who may set it.** Only a service account's key whose account the
+  operator gave a ceiling ([operations](operations.md#registry-access-ceilings)).
+  The match is on the key's authenticated service account, never on
+  anything in the request; the operator configures no tenant, since an
+  account belongs to one tenant and so implies it. A person's key, an operator's, or
+  another account's is refused with 403 `registry_access_denied`, as is
+  any Run when the operator configured no integration. Omitted, nothing
+  changes: the Run is a legacy Run with no grant.
+- **Paths are relative** to the integration's repository prefix, which the
+  operator sets; `widgets/app` above is
+  `<host>/<repo_prefix>/widgets/app`. A path names no host, tag or digest.
+- **Grammar.** Segments of lowercase ASCII letters and digits, with single
+  `.`, `_` or `-` between them (`[a-z0-9]+(?:[._-][a-z0-9]+)*`), joined by
+  `/`. An entry is an exact repository path, or a literal path followed by
+  `/*`, meaning every repository below it, at any depth: `team/*` matches
+  `team/a` and `team/a/b`, never `team` itself nor `teamx/a`. Refused: a
+  leading or trailing `/` (but the final `/*`), empty segments, `.` and
+  `..`, whitespace, uppercase, `%`, `:`, `\`, `{}`, `$`, `?`, `@`, `*`
+  anywhere else, control characters, a first segment with a `.` or
+  `localhost` (a registry host), more than 32 entries per list, and an
+  entry over 256 characters. Entries are checked as sent, never trimmed or
+  lowercased into validity.
+- **Canonical form.** luxd sorts each list, removes duplicates and drops
+  an entry another entry already covers (`a/*` covers `a/b` and `a/b/*`,
+  not `a`). An empty list is allowed: `{read: [], push: []}` opts in with
+  no grant.
+- **push needs read.** Every `push` entry must lie within the request's
+  own `read` (an image push reads it too); otherwise 422 `invalid_spec`.
+- **Within the ceiling, or not at all.** Every `read` entry must lie
+  within the integration's `read` ceiling and every `push` within its
+  `push` ceiling: equal to an entry, or under one ending in `/*`. A `/*`
+  request fits only a `/*` ceiling (`x/*` fits `x/*`, not exact `x`). One
+  entry outside refuses the whole Run with 403 `registry_access_denied`,
+  each such entry in `details`; nothing is narrowed or dropped.
+- **Size.** luxd compiles the grant into a session policy that will scope
+  the credential later. Over 2,048 bytes it is refused with 422
+  `registry_policy_too_large`: ask for fewer or broader paths. The full
+  name `<repo_prefix>/<path>` must also fit ECR's 256 characters (422
+  `invalid_spec`).
+- **Reading it back.** `GET /v1/runs/{id}`, and each Run in `GET /v1/runs`,
+  shows the recorded grant as `registryAccess`: the canonical `read` and `push`, the submitting
+  `serviceAccountId` (fixed for the Run's life), and a `revision`, 0 at
+  submit. It is not part of the stored `spec`. No credential is ever
+  shown or stored.
+- A replay with the same `Idempotency-Key` must carry the same canonical
+  grant (409 `idempotency_conflict` otherwise). It is checked against the
+  ceiling as it is now, before the earlier Run is looked up: after the
+  operator narrows the ceiling below the grant, or removes the
+  integration, the replay gets 403 `registry_access_denied`, not the Run
+  the first submit made.
+- Errors found after canonicalisation (a `push` entry outside `read`, an
+  entry outside the ceiling, a full name too long) quote the entry, with
+  no list index: the canonical list's order is not the one sent. Invalid
+  entries are reported before it, with the index as sent
+  (`registry.access.read[0]`).
+
 ### A shared build cache
 
 `image.build.cache` names a registry repository, with no tag, where hosts
