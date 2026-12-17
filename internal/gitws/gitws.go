@@ -28,9 +28,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/marcioapm/lux/internal/proto"
+	"github.com/marcioapm/lux/internal/spec"
 )
 
 // Repo is one repository to materialize or push to.
@@ -59,6 +62,74 @@ type Manager struct {
 	mu      sync.Mutex
 	locks   map[string]*mirrorLock
 	known   map[string]bool // mirrored "tenant\x00url"
+	// local: in tests only (AllowLocalRemotesInTests), remotes that are local
+	// repositories or loopback servers, and the protocols to allow them.
+	local localRemotes
+}
+
+type localRemotes struct {
+	urls      bool   // checkRemote takes a path, file:// and loopback http(s)
+	protocols string // GIT_ALLOW_PROTOCOL in place of remoteProtocols
+}
+
+// testLocalRemotes: AllowLocalRemotesInTests was called (by a test
+// binary); every Manager made after takes local remotes.
+var testLocalRemotes atomic.Bool
+
+// AllowLocalRemotesInTests lets the test binary's Managers use a bare
+// repository on disk, or a server on loopback, as a remote, which a runner
+// refuses (checkRemote, remoteProtocols). It panics outside a test binary.
+func AllowLocalRemotesInTests() {
+	if !testing.Testing() {
+		panic("gitws: AllowLocalRemotesInTests outside a test")
+	}
+	testLocalRemotes.Store(true)
+}
+
+// remoteProtocols is GIT_ALLOW_PROTOCOL for every command that talks to a
+// repository's url: git refuses any other transport (file and local
+// paths, ext, fd, ssh, git) for the url itself and for any HTTP alternates.
+// Commands on the runner's own repositories (the mirror, scratch repositories,
+// bundles) don't set it: they use the local transport.
+const remoteProtocols = "http:https"
+
+// checkRemote is why the runner will not fetch from or push to u, or nil:
+// spec.GitRemoteProblem, checked again here since a stored spec is not
+// normalized again on every resume.
+func (m *Manager) checkRemote(name, u string) error {
+	if problem := spec.GitRemoteProblem(u); problem != "" && !(m.local.urls && localTestRemote(u)) {
+		return fmt.Errorf("repository %s: remote URL refused: %s", name, problem)
+	}
+	return nil
+}
+
+// localTestRemote: a remote AllowLocalRemotesInTests takes. Never a remote helper.
+func localTestRemote(u string) bool {
+	if strings.Contains(u, "::") {
+		return false
+	}
+	if filepath.IsAbs(u) || strings.HasPrefix(u, "file:///") {
+		return true
+	}
+	p, err := url.Parse(u)
+	if err != nil || p.User != nil || (p.Scheme != "http" && p.Scheme != "https") {
+		return false
+	}
+	h := p.Hostname()
+	return h == "127.0.0.1" || h == "::1" || h == "localhost"
+}
+
+// remoteGit is git for a command that talks to the repository at u (named
+// in args): only once checkRemote passes it, and only over http(s).
+func (m *Manager) remoteGit(ctx context.Context, dir, token, name, u string, args ...string) (string, error) {
+	if err := m.checkRemote(name, u); err != nil {
+		return "", err
+	}
+	allow := remoteProtocols
+	if m.local.protocols != "" {
+		allow = m.local.protocols
+	}
+	return runGit(ctx, dir, token, allow, args...)
 }
 
 // mirrorLock guards one mirror against the two ways a local clone of it
@@ -83,6 +154,9 @@ type mirrorLock struct {
 
 func New(dataDir string) *Manager {
 	m := &Manager{mirrors: filepath.Join(dataDir, "mirrors"), locks: map[string]*mirrorLock{}, known: map[string]bool{}}
+	if testLocalRemotes.Load() {
+		m.local = localRemotes{urls: true, protocols: remoteProtocols + ":file"}
+	}
 	entries, _ := os.ReadDir(m.mirrors)
 	for _, e := range entries {
 		b, err := os.ReadFile(filepath.Join(m.mirrors, e.Name(), "lux-url"))
@@ -140,10 +214,23 @@ func (m *Manager) mirrorPath(tenant, u string) string {
 // only, never in a config file or a URL. Hooks are off: nothing in a
 // repository runs code as the runner.
 func git(ctx context.Context, dir, token string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-c", "core.hooksPath=/dev/null"}, args...)...)
+	return runGit(ctx, dir, token, "", args...)
+}
+
+// runGit is git, with the remote transport allow-list and redirects off
+// unless allow is empty (an internal local command).
+func runGit(ctx context.Context, dir, token, allow string, args ...string) (string, error) {
+	config := []string{"-c", "core.hooksPath=/dev/null"}
+	if allow != "" {
+		config = append(config, "-c", "http.followRedirects=false")
+	}
+	cmd := exec.CommandContext(ctx, "git", append(config, args...)...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/bin/false", "LC_ALL=C",
 		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null")
+	if allow != "" {
+		cmd.Env = append(cmd.Env, "GIT_ALLOW_PROTOCOL="+allow)
+	}
 	if token != "" {
 		auth := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
 		cmd.Env = append(cmd.Env, "GIT_CONFIG_COUNT=1",
@@ -176,6 +263,9 @@ var noAutoGC = []string{"-c", "gc.auto=0", "-c", "maintenance.auto=false"}
 func (m *Manager) mirror(ctx context.Context, r Repo, cloning bool) (path string, release func(), err error) {
 	if r.Tenant == "" {
 		return "", nil, fmt.Errorf("repository %s: no tenant", r.Name)
+	}
+	if err := m.checkRemote(r.Name, r.URL); err != nil {
+		return "", nil, err
 	}
 	asked := time.Now()
 	path = m.mirrorPath(r.Tenant, r.URL)
@@ -216,7 +306,7 @@ func (m *Manager) update(ctx context.Context, r Repo, path string, l *mirrorLock
 		l.files.Lock()
 		defer l.files.Unlock()
 		started := time.Now()
-		if _, err := git(ctx, path, r.Token, append(noAutoGC, "fetch", "--prune", "--tags", r.URL, "+refs/heads/*:refs/heads/*")...); err != nil {
+		if _, err := m.remoteGit(ctx, path, r.Token, r.Name, r.URL, append(noAutoGC, "fetch", "--prune", "--tags", r.URL, "+refs/heads/*:refs/heads/*")...); err != nil {
 			return err
 		}
 		l.fetchedAt = started
@@ -235,7 +325,7 @@ func (m *Manager) update(ctx context.Context, r Repo, path string, l *mirrorLock
 	tmp := path + ".tmp"
 	os.RemoveAll(tmp)
 	started := time.Now()
-	if _, err := git(ctx, m.mirrors, r.Token, "clone", "--mirror", "--quiet", r.URL, tmp); err != nil {
+	if _, err := m.remoteGit(ctx, m.mirrors, r.Token, r.Name, r.URL, "clone", "--mirror", "--quiet", r.URL, tmp); err != nil {
 		os.RemoveAll(tmp)
 		return err
 	}
@@ -377,7 +467,7 @@ func (m *Manager) Push(ctx context.Context, r Repo, bundle, branch, lease string
 	// Always asked of the remote, even when head is the lease: the lease
 	// may be a caller's expectation, not where the branch is.
 	ref := "refs/heads/" + branch
-	out, err := git(ctx, work, r.Token, "push", "--porcelain", "--force-with-lease="+ref+":"+lease, r.URL, "refs/lux/push:"+ref)
+	out, err := m.remoteGit(ctx, work, r.Token, r.Name, r.URL, "push", "--porcelain", "--force-with-lease="+ref+":"+lease, r.URL, "refs/lux/push:"+ref)
 	if err != nil {
 		res.Error = out
 		// Only a failed lease means the branch moved; a server refusing the
@@ -487,6 +577,9 @@ func (m *Manager) SyncBundleFrom(ctx context.Context, r Repo, base, checkout, bu
 	if r.Ref == "" {
 		return t, fmt.Errorf("repository %s: no ref to sync to", r.Name)
 	}
+	if err := m.checkRemote(r.Name, r.URL); err != nil {
+		return t, err
+	}
 	if checkout != "" && r.Tenant != "" {
 		if _, err := os.Stat(filepath.Join(m.mirrorPath(r.Tenant, r.URL), "HEAD")); err != nil {
 			if t, err := m.seededBundle(ctx, r, base, checkout, bundle); err == nil {
@@ -571,6 +664,10 @@ func (m *Manager) seededBundle(ctx context.Context, r Repo, base, checkout, bund
 	run := func(token string, args ...string) (string, error) {
 		return git(ctx, work, token, append(slices.Concat(noAutoGC, untrustedObjects), args...)...)
 	}
+	// The commands that talk to the remote.
+	remote := func(args ...string) (string, error) {
+		return m.remoteGit(ctx, work, r.Token, r.Name, r.URL, append(slices.Concat(noAutoGC, untrustedObjects), args...)...)
+	}
 	if _, err := run("", "init", "--quiet", "--bare"); err != nil {
 		return t, err
 	}
@@ -593,7 +690,7 @@ func (m *Manager) seededBundle(ctx context.Context, r Repo, base, checkout, bund
 	for _, n := range names {
 		patterns = append(patterns, n, n+"^{}")
 	}
-	out, err := run(r.Token, patterns...)
+	out, err := remote(patterns...)
 	if err != nil {
 		return t, err
 	}
@@ -625,7 +722,7 @@ func (m *Manager) seededBundle(ctx context.Context, r Repo, base, checkout, bund
 	// Only what the checkout lacks: the negotiation's one tip is base,
 	// which luxd, not the checkout, says it has. The checkout's refs are
 	// never read.
-	if _, err := run(r.Token, append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
+	if _, err := remote(append([]string{"fetch", "--quiet", "--no-tags", "--no-write-fetch-head",
 		"--negotiation-tip=refs/lux/base", r.URL}, specs...)...); err != nil {
 		return t, err
 	}

@@ -413,6 +413,64 @@ func TestGitURLWithCredentialsIsRefused(t *testing.T) {
 	}
 }
 
+// The runner fetches a repository's url as root on the host, outside the
+// Run's egress rules, with only an HTTP header for credentials: anything
+// but http(s) to a host that is not the runner's own is refused, naming
+// the repository.
+func TestGitURLMustBeHTTPToAnotherHost(t *testing.T) {
+	spec := func(u string) RunSpec {
+		return RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
+			Volumes: []Volume{{Name: "workspace", Path: "/workspace", Kind: "state"}},
+			Git: &Git{Repositories: []Repository{{Name: "ok", URL: "https://github.com/o/ok.git"},
+				{Name: "a", URL: u}}}}
+	}
+	for _, u := range []string{
+		"file:///x", "/abs/path", "../rel", "rel", "ext::sh -c id", "fd::3", "ssh://h/x", "git://h/x", "git@h:x",
+		"git+ssh://h/x", "ftp://h/x", "HTTPS://github.com/o/r.git", "http:h/x", "https:/h/x",
+		"http://127.0.0.1/x", "http://127.9.9.9:8080/x", "http://localhost/x", "http://LOCALHOST./x", "http://a.localhost/x",
+		"http://[::1]/x", "http://[::ffff:127.0.0.1]/x", "http://169.254.169.254/x", "http://[fe80::1]/x",
+		"http://0.0.0.0/x", "http://[::]/x", "http://127.1/x", "http://2130706433/x", "http://0x7f.0.0.1/x",
+		"https:///nohost", "https://u:p@github.com/o/r.git",
+	} {
+		s := spec(u)
+		var ve *ValidationError
+		if err := s.Normalize(BuiltinDefaults); !errors.As(err, &ve) || !strings.Contains(err.Error(), "git.repositories[1].url") {
+			t.Errorf("%q: want a ValidationError naming git.repositories[1].url, got %v", u, err)
+		}
+	}
+	for _, u := range []string{"https://github.com/o/r.git", "http://10.1.2.3:8080/r.git", "https://gitlab.example.com:8443/g/r",
+		"http://192.168.1.4/r.git", "https://[2001:db8::1]/r.git", "https://git.example.com./r.git"} {
+		s := spec(u)
+		if err := s.Normalize(BuiltinDefaults); err != nil {
+			t.Errorf("%q: %v", u, err)
+		}
+	}
+}
+
+func TestGitRemoteHostnameMustBeASCII(t *testing.T) {
+	for _, c := range []struct {
+		name, url, problem string
+	}{
+		{"ASCII", "https://repo.test/café.git", ""},
+		{"Punycode", "https://xn--caf-dma.test/caf%C3%A9.git", ""},
+		{"Unicode", "https://café.test/project.git", "the host must be ASCII: use Punycode for internationalized names"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Command: []string{"true"}},
+				Volumes: []Volume{{Name: "workspace", Path: "/workspace"}},
+				Git:     &Git{Repositories: []Repository{{Name: "r", URL: c.url}}}}
+			err := s.Normalize(BuiltinDefaults)
+			if c.problem == "" {
+				if err != nil || s.Git.Repositories[0].URL != c.url {
+					t.Fatalf("Normalize: URL = %q, err = %v", s.Git.Repositories[0].URL, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "git.repositories[0].url: "+c.problem) {
+				t.Fatalf("Normalize: want %q, got %v", c.problem, err)
+			}
+		})
+	}
+}
+
 func TestMCPServers(t *testing.T) {
 	tok := []MCPHeader{{Name: "Authorization", Secret: "MCP_TOKEN"}}
 	base := func(net Network, servers ...MCPServer) RunSpec {
@@ -666,6 +724,8 @@ func TestAddRepositories(t *testing.T) {
 		"existing name":       {Repository{Name: "api", URL: "https://example.com/x.git"}, "duplicate name"},
 		"no url":              {Repository{Name: "x"}, "url is required"},
 		"credentials in url":  {Repository{Name: "x", URL: "https://u:p@example.com/x.git"}, "must not carry credentials"},
+		"local path url":      {Repository{Name: "x", URL: "/srv/lux/mirrors/other.git"}, "git.repositories[1].url: need an http or https URL"},
+		"metadata host url":   {Repository{Name: "x", URL: "http://169.254.169.254/x"}, "git.repositories[1].url: the host must not be"},
 		"not on a state vol":  {Repository{Name: "x", URL: "https://example.com/x.git", Path: "/opt/x"}, "not on a state volume"},
 		"a secret it can see": {Repository{Name: "x", URL: "https://example.com/x.git", Credential: "ANTHROPIC_API_KEY"}, "the workload sees"},
 	} {
