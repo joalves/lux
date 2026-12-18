@@ -84,7 +84,11 @@ type placement struct {
 	// when a stop is requested. Set by supervise.
 	liveIdle, liveBusy chan struct{}
 	cancelLive         context.CancelFunc
-	user               passwd.User // who the workload runs as
+	// execMu: held for writing while a live snapshot has the container
+	// paused, for reading by each podman exec into it (which fails on a
+	// paused container), so neither waits on a frozen workload.
+	execMu sync.RWMutex
+	user   passwd.User // who the workload runs as
 	// groups are the workload's supplementary gids from the image's
 	// /etc/group (imageGroups), recomputed on every placement.
 	groups []int
@@ -809,11 +813,12 @@ func (p *placement) finish(ctx context.Context, exit *exitRecord) {
 		return
 	}
 	if !snapshotReported {
+		// Live snapshots still on the host go: the exit snapshot that
+		// follows is the newer state, and luxd makes none of them the
+		// Run's once its placement stops, so their uploads would only
+		// hold up the exit snapshot's.
+		p.dropLive()
 		p.collectCheckpoints(ctx)
-		// A live snapshot exported but not yet acknowledged when the
-		// container exited: reported now, so its files are uploaded and
-		// deleted rather than left on the host.
-		p.resendLive(ctx)
 	}
 	if !snapshotReported && !p.reportSnapshot(ctx, exportCtx, exit) {
 		return
@@ -1442,10 +1447,16 @@ func (p *placement) requestStop(ctx context.Context, reason string) {
 	}
 	// A live snapshot under way would compete with the exit snapshot for
 	// the disk: the exit snapshot is the newer state.
-	if p.cancelLive != nil {
+	live := p.cancelLive != nil
+	if live {
 		p.cancelLive()
 	}
 	p.mu.Unlock()
+	// Nor are earlier ones uploaded: luxd makes none of them the Run's
+	// once it is stopping.
+	if live {
+		p.dropLive()
+	}
 	p.wake()
 	if reason == stopSpotReclaim {
 		// Every phase: a starting or building placement is cancelled above,

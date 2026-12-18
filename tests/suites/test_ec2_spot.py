@@ -212,6 +212,15 @@ def test_a_spot_host_lost_without_notice_resumes_from_its_live_snapshot(lux, liv
     assert len(run["placements"]) == 2 and run["placements"][0]["hostName"] != run["placements"][1]["hostName"], run
     assert run["sessionId"] == first["sessionId"], "the conversation restarted instead of continuing"
     assert not lux.events(run_id, "session.lost"), "the session was restored, yet reported lost"
+    # The files came back too, not just the conversation.
+    lux.wait_activity(run_id, "idle", timeout=60)
+    since = lux.records(run_id)[-1]["cursor"]
+    lux.run("steer", run_id, "read /workspace/word.txt")
+    wait_until(lambda: "PINEAPPLE" in lux.logs(run_id, "--since", since), 60, 0.5,
+               "the restored workspace does not hold the file written before the host was lost")
+    # Paused for each export, and resumed after it.
+    done = [e for e in lux.events(run_id, "snapshot.local.completed") if e["data"].get("live")]
+    assert done and all("paused_ms" in e["data"] for e in done), done
     lux.run("terminate", run_id, "--wait")
 
 
@@ -227,6 +236,9 @@ def test_a_lost_claude_session_starts_afresh_instead_of_failing(lux, no_live_sna
     (inst,) = ec2.running()
     ec2.kill(inst["id"])
     lux.wait_state(run_id, "lost", timeout=90)
+    # No snapshot reached S3: the volumes start empty, and the transcript
+    # of the session the Run keeps is not in them.
+    assert lux.get(run_id).get("snapshotId") is None, lux.get(run_id)
     lux.run("resume", run_id)
     wait_until(lambda: lux.get(run_id).get("sessionId") not in (None, "", first["sessionId"]), 120, 0.5, "no new session")
     lux.wait_activity(run_id, "idle", timeout=60)

@@ -99,8 +99,21 @@ func (p *placement) setBases(repo, commit string, moved bool) {
 }
 
 // execShim runs `lux-shim <sub> <args as JSON>` in a Run's container as
-// user.
+// user, once no live snapshot has it paused (execLock).
 func (r *Runner) execShim(ctx context.Context, runID, user, sub string, args any) ([]byte, error) {
+	defer r.execLock(runID)()
 	return r.pm.Run(ctx, "exec", "--user", user, "--workdir", "/", containerName(runID),
 		proto.ShimBinary, sub, string(proto.Marshal(args)))
+}
+
+// execLock waits for a live snapshot that has runID's container paused
+// (podman cannot exec into a paused container), and keeps the next one
+// from pausing it until the returned func is called.
+func (r *Runner) execLock(runID string) func() {
+	p := r.placement(runID, 0)
+	if p == nil {
+		return func() {}
+	}
+	p.execMu.RLock()
+	return p.execMu.RUnlock
 }

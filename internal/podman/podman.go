@@ -518,6 +518,18 @@ func (p *Podman) Stop(ctx context.Context, name string, timeout time.Duration) e
 	return err
 }
 
+// Pause freezes every process of a container (its cgroup's freezer) until
+// Unpause: its files stay as they are while something reads them.
+func (p *Podman) Pause(ctx context.Context, name string) error {
+	_, err := p.Run(ctx, "pause", name)
+	return err
+}
+
+func (p *Podman) Unpause(ctx context.Context, name string) error {
+	_, err := p.Run(ctx, "unpause", name)
+	return err
+}
+
 func (p *Podman) Kill(ctx context.Context, name, signal string) error {
 	_, err := p.Run(ctx, "kill", "-s", signal, name)
 	return err

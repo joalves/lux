@@ -130,7 +130,10 @@ type Runner struct {
 	// recordMu serializes read-modify-write of snapshot records (uploader,
 	// discard, report).
 	recordMu sync.Mutex
-	streams  streams
+	// liveExport: one live snapshot export at a time on the host
+	// (livesnapshot.go).
+	liveExport sync.Mutex
+	streams    streams
 	// nestedSeccomp is the seccomp profile for nested-containers Runs, or
 	// "" if this host does not offer them.
 	nestedSeccomp string

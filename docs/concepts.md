@@ -160,23 +160,47 @@ workspace still exporting) loses the whole placement's work. So a running
 placement also takes **live snapshots**:
 
 - The runner exports the state volumes while the container runs, every
-  `snapshots.live_every` (luxd's setting, default 15 minutes), and early
+  `snapshots.live_every` (luxd's setting, default 15 minutes, less up to a
+  tenth so that Runs placed together do not export at once), and early
   when an agent's turn ends (at most every third of that interval). An
-  agent that has done nothing since the last one takes none. The export
-  does not pause the workload, so a file written during it may be caught
-  half-written; the agent's transcript is append-only, and git recovers
-  from an interrupted write.
-- The snapshot is reported (`snapshot.live` event) and uploaded at once,
-  then its local files are deleted. Only one is on the host at a time; none
-  is taken while the host is short of disk, or once the placement is
-  stopping (its exit snapshot follows).
+  agent that has done nothing since the last one takes none.
+- **The workload is paused for the export** (`podman pause`, the cgroup
+  freezer), so the snapshot is one point in time: a repository's refs and
+  objects, or a database and its write-ahead log, are as they were
+  together. It is resumed as soon as the export ends, however it ends (a
+  failure, a stop, a panic). The pause lasts as long as the export, which
+  grows with the state volumes (`paused_ms` on `snapshot.local.completed`);
+  a server the Run serves does not answer meanwhile. An export still
+  running after 5 minutes is abandoned and the workload resumed; after two
+  in a row the placement takes no more. If the pause fails, that snapshot
+  is skipped, never exported unpaused.
+- One live export runs at a time on a host, and none while a command runs
+  in the container (a push, a diff, a sync): podman cannot exec into a
+  paused container. Such a command waits for an export under way.
+- The snapshot is reported (`snapshot.live` event) and uploaded, then its
+  local files are deleted. Only one is on the host at a time; none is
+  taken before the runner has measured the state volumes, while the host
+  is short of disk (the export must leave the disk guard's low mark free),
+  or once the placement is stopping (its exit snapshot follows). A failed
+  one is retried after a minute, then after twice as long each time, up to
+  the interval.
+- Exit snapshots upload before live snapshots, of every Run on the host:
+  a live upload under way gives way as soon as an exit snapshot is
+  reported. Once a placement is stopping, its live snapshots not yet
+  uploaded are deleted: none of them can become the Run's any more.
 - Once uploaded, the newest live snapshot is the Run's snapshot, with the
-  agent session it held, until the placement's exit snapshot is recorded.
-  A Run whose host goes before then resumes from it: it loses the work
-  since that live snapshot, not everything since it was placed.
-- If the Run's snapshot was lost with its host before its upload finished,
-  the scheduler falls back to the Run's newest uploaded snapshot (a
-  `snapshot.fallback` event names both), rather than ending the Run `lost`.
+  agent session it held, while its placement runs (not once it is
+  stopping or lost, nor once the Run is resuming from a snapshot a person
+  chose) and until the placement's exit snapshot is recorded. A Run whose
+  host goes before then resumes from it: it loses the work since that
+  live snapshot, not everything since it was placed.
+- If the Run's exit snapshot was lost with its host before its upload
+  finished, a Run with `resumePolicy` `auto` falls back to the same
+  placement's newest uploaded live snapshot, if it is at most twice
+  `live_every` (at least an hour) older (a `snapshot.fallback` event names
+  both), rather than ending `lost`. It resumes that snapshot's session, or
+  none if it names none. Any other Run, or one with no such snapshot,
+  ends `lost` as before, for a person to choose what it restores.
 - By default only placements on spot hosts take them
   (`snapshots.live_hosts = "spot"`; `"all"` for every host), and only Runs
   resumed from their state (`resumePolicy` `auto` or `manual`; not

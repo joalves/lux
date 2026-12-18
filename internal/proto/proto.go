@@ -688,11 +688,10 @@ type SnapshotDone struct {
 }
 
 // SnapshotLive is a running placement's live snapshot: its state volumes
-// as they were while the workload ran. Not a consistent point in time
-// (files written during the export may be caught half way), so it is the
-// Run's restore point only until something better is: luxd makes it the
-// Run's snapshot once uploaded, until the placement's exit snapshot is
-// recorded.
+// exported with the workload paused, so one point in time. luxd makes it
+// the Run's snapshot once uploaded, while the placement runs and until its
+// exit snapshot is recorded. Refused (Ack.Refused) once the placement is
+// stopping: it could never become the Run's.
 type SnapshotLive struct {
 	Manifest Manifest `json:"manifest"`
 }

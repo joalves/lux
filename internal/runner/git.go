@@ -523,7 +523,9 @@ func (p *placement) bundle(ctx context.Context, r spec.Repository) (path, op str
 	args := []string{"exec", "--user", user, "--workdir", r.Path, containerName(p.runID),
 		"sh", "-c", bundleScript, "sh", "push", proto.ShimRunDir + "/push/" + name}
 	path = filepath.Join(dir, name)
+	unlock := p.r.execLock(p.runID)
 	out, err := p.r.pm.Run(ctx, append(args, proto.OperationStates...)...)
+	unlock()
 	got := strings.TrimSpace(string(out))
 	switch state, found := strings.CutPrefix(got, "lux-operation:"); {
 	case err != nil:

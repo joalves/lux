@@ -757,6 +757,11 @@ func (s *Server) applySnapshotDone(ctx context.Context, tx pgx.Tx, tenantID, hos
 	if err := tx.QueryRow(ctx, `SELECT id FROM placements WHERE run_id = $1 AND epoch = $2`, runID, epoch).Scan(&placementID); err != nil {
 		return false, err
 	}
+	// Whatever the report says, the placement is ending: its live
+	// snapshots still uploading can no longer become the Run's.
+	if err := dropPendingLive(ctx, tx, runID, epoch); err != nil {
+		return false, err
+	}
 	// A savepoint, so that a refusal found halfway undoes what came before.
 	sp, err := tx.Begin(ctx)
 	if err != nil {

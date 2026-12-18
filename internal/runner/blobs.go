@@ -150,11 +150,15 @@ func readRecordFile(path string) (*snapshotRecord, error) {
 	return &rec, nil
 }
 
-// uploader uploads blobs in the background, oldest first, retrying until
+// uploader uploads blobs in the background, in uploadOrder, retrying until
 // luxd has them. Runs across restarts: pending uploads are on disk.
 type uploader struct {
 	r  *Runner
 	kc chan struct{}
+	// liveCancel ends the live snapshot upload under way, if any
+	// (preemptLive).
+	mu         sync.Mutex
+	liveCancel context.CancelFunc
 }
 
 func newUploader(r *Runner) *uploader { return &uploader{r: r, kc: make(chan struct{}, 1)} }
@@ -164,6 +168,19 @@ func (u *uploader) kick() {
 	case u.kc <- struct{}{}:
 	default:
 	}
+}
+
+// preemptLive ends a live snapshot's upload under way, and starts a new
+// pass: an exit snapshot was reported (it goes first), or the live
+// snapshot was deleted. The live one is uploaded again later, if it is
+// still wanted.
+func (u *uploader) preemptLive() {
+	u.mu.Lock()
+	if u.liveCancel != nil {
+		u.liveCancel()
+	}
+	u.mu.Unlock()
+	u.kick()
 }
 
 func (u *uploader) loop(ctx context.Context) {
@@ -202,6 +219,13 @@ func (u *uploader) pass(ctx context.Context) {
 		if !rec.Discard && allUploaded(rec) {
 			continue
 		}
+		// A live snapshot that can no longer become its Run's (an exit
+		// snapshot of its placement is recorded, or the placement is
+		// stopping or over) is deleted rather than uploaded.
+		if rec.Live != nil && u.r.liveObsolete(rec, records) {
+			removeSnapshotFiles(u.r, snapID, rec)
+			continue
+		}
 		stale, ok := staleEpochs[rec.RunID]
 		if !ok {
 			stale = u.r.staleEpoch(rec.RunID)
@@ -216,7 +240,26 @@ func (u *uploader) pass(ctx context.Context) {
 				continue
 			}
 			started := time.Now()
-			err := u.upload(ctx, up)
+			upCtx, cancel := ctx, context.CancelFunc(func() {})
+			if rec.Live != nil {
+				upCtx, cancel = context.WithCancel(ctx)
+				u.mu.Lock()
+				u.liveCancel = cancel
+				u.mu.Unlock()
+			}
+			err := u.upload(upCtx, up)
+			if rec.Live != nil {
+				u.mu.Lock()
+				u.liveCancel = nil
+				u.mu.Unlock()
+			}
+			preempted := upCtx.Err() != nil && ctx.Err() == nil
+			cancel()
+			if preempted {
+				// preemptLive: the next pass starts with what goes first.
+				u.r.log.Info("live snapshot upload preempted", "run", rec.RunID, "snapshot_id", snapID, "blob", up.BlobID)
+				return
+			}
 			outcome := "success"
 			if err != nil {
 				outcome = "failed"
@@ -251,23 +294,51 @@ func (u *uploader) pass(ctx context.Context) {
 	}
 }
 
-// uploadOrder: snapshots' records before published artifacts' (a resume
-// elsewhere waits for a snapshot), each group oldest first.
+// uploadOrder: exit snapshots' (and git checkpoints') records first, of
+// every Run on the host: a resume elsewhere waits for them, and a spot
+// reclaim leaves two minutes. Then live snapshots' (a restore point only
+// until the exit snapshot is), then published artifacts'. Each group
+// oldest first.
 func uploadOrder(records map[string]*snapshotRecord) []string {
 	ids := slices.Collect(maps.Keys(records))
 	slices.SortFunc(ids, func(a, b string) int {
 		ra, rb := records[a], records[b]
-		return cmp.Or(cmp.Compare(btoi(ra.Published != nil), btoi(rb.Published != nil)),
+		return cmp.Or(cmp.Compare(uploadRank(ra), uploadRank(rb)),
 			cmp.Compare(ra.Created, rb.Created), strings.Compare(a, b))
 	})
 	return ids
 }
 
-func btoi(b bool) int {
-	if b {
+func uploadRank(rec *snapshotRecord) int {
+	switch {
+	case rec.Published != nil:
+		return 2
+	case rec.Live != nil:
 		return 1
 	}
 	return 0
+}
+
+// isExitSnapshot: rec is a placement's exit snapshot's record (not a live
+// snapshot's, a checkpoint's or a published artifact's).
+func isExitSnapshot(rec *snapshotRecord) bool {
+	return rec.Live == nil && rec.Checkpoint == nil && rec.Published == nil
+}
+
+// liveObsolete: live snapshot rec can no longer become its Run's: its
+// placement recorded an exit snapshot, or it is stopping, over or fenced
+// off (its Run's local state says), so luxd will not promote it.
+func (r *Runner) liveObsolete(rec *snapshotRecord, records map[string]*snapshotRecord) bool {
+	for _, o := range records {
+		if isExitSnapshot(o) && o.RunID == rec.RunID && o.Epoch == rec.Epoch {
+			return true
+		}
+	}
+	st, err := readRunState(r.runDir(rec.RunID))
+	if err != nil {
+		return true // the Run's local state is gone
+	}
+	return st.Epoch != rec.Epoch || st.Stale || st.StopReason != "" || st.Phase != "started"
 }
 
 func allUploaded(rec *snapshotRecord) bool {
@@ -293,7 +364,7 @@ func (r *Runner) markReported(snapID string) {
 		runID, epoch = rec.RunID, rec.Epoch
 	})
 	for id, rec := range r.snapshotRecords() {
-		if id != snapID && !rec.Reported && rec.Published == nil && rec.Checkpoint == nil && rec.Live == nil && rec.RunID == runID && rec.Epoch == epoch {
+		if id != snapID && !rec.Reported && isExitSnapshot(rec) && rec.RunID == runID && rec.Epoch == epoch {
 			r.updateRecord(id, func(rec *snapshotRecord) { rec.Reported = true })
 		}
 	}
@@ -305,6 +376,8 @@ func (r *Runner) markReported(snapID string) {
 func (r *Runner) snapshotAcked(snapID string, ack proto.Ack) {
 	if !ack.Refused {
 		r.markReported(snapID)
+		// It goes before any live snapshot's upload under way.
+		r.uploads.preemptLive()
 		return
 	}
 	r.log.Warn("luxd refused the snapshot report; deleting its files", "snapshot", snapID)

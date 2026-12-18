@@ -525,10 +525,12 @@ func (r *Runner) localCopies() []localCopy {
 // resumed (its policy exports nothing on its stop, spec.ExportsOnStop:
 // never, or transient stopped other than by a move; or terminated). A
 // transient Run stopped for a move is resumed from its export. Volumes
-// whose export failed hold the Run's only copy.
+// whose export failed hold the Run's only copy. Live snapshots' records do
+// not count: a placement no longer live has none worth uploading (the
+// uploader deletes them), and the local volumes are never theirs.
 func heldInS3(st *runState, records map[string]*snapshotRecord) bool {
 	for _, rec := range records {
-		if rec.RunID == st.RunID && (!rec.Reported || !allUploaded(rec)) {
+		if rec.RunID == st.RunID && rec.Live == nil && (!rec.Reported || !allUploaded(rec)) {
 			return false
 		}
 	}

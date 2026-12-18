@@ -90,6 +90,19 @@ func (s *Server) applySnapshotLive(ctx context.Context, tx pgx.Tx, tenantID, hos
 	case !errors.Is(err, pgx.ErrNoRows):
 		return false, err
 	}
+	// A new one from a placement that is stopping or has reported its exit
+	// snapshot (or had it refused) can never become the Run's
+	// (promoteLiveSnapshot): refused, so its files are deleted rather than
+	// uploaded.
+	var ending bool
+	if err := tx.QueryRow(ctx, `SELECT p.stop_requested_at IS NOT NULL OR p.state NOT IN `+promotablePlacementStates+` OR p.snapshot_refused
+			OR EXISTS (SELECT 1 FROM snapshots x WHERE x.run_id = $1 AND x.epoch = $2 AND NOT x.live)
+		FROM placements p WHERE p.id = $3`, runID, epoch, placementID).Scan(&ending); err != nil {
+		return false, err
+	}
+	if ending {
+		return true, nil
+	}
 	sp, err := tx.Begin(ctx)
 	if err != nil {
 		return false, err
@@ -128,12 +141,26 @@ func (s *Server) applySnapshotLive(ctx context.Context, tx pgx.Tx, tenantID, hos
 	return false, sp.Commit(ctx)
 }
 
+// promotablePlacementStates, for SQL: a placement whose live snapshots
+// may become its Run's (promoteLiveSnapshot): it runs, and is not stopping.
+const promotablePlacementStates = "('starting', 'running')"
+
+// activeRunStates, for SQL: a Run whose current placement may be running
+// and not stopping. Not queued (resuming: a person or a fallback chose the
+// snapshot it restores), stopping or ended.
+const activeRunStates = "('scheduled', 'starting', 'running')"
+
 // promoteLiveSnapshot makes the newest uploaded live snapshot of a Run's
-// placement epoch the Run's snapshot, with its session, while epoch is the
-// Run's current placement and no exit snapshot of it is recorded (nor
-// refused: a person decides what that Run restores): a newer restore point
-// than any it has. What it replaced is superseded (reapSuperseded deletes
-// it). The caller holds the Run's row.
+// placement epoch the Run's snapshot, with its session: a newer restore
+// point than any it has. Only while that placement is the Run's current
+// one, and still runs: the Run is active (not queued, which means a person
+// or a fallback chose its snapshot, nor stopping), the placement is not
+// stopping, lost or ended, and it has no exit snapshot, recorded or
+// refused (a person then decides what the Run restores). Nothing else sets
+// an active Run's snapshot, so it replaces only the one the placement
+// started from or an older live one of its own (best is the newest). What
+// it replaced is superseded (reapSuperseded deletes it). The caller holds
+// the Run's row.
 func promoteLiveSnapshot(ctx context.Context, tx pgx.Tx, runID string, epoch int) (string, error) {
 	var promoted string
 	err := tx.QueryRow(ctx, `WITH best AS (
@@ -145,10 +172,10 @@ func promoteLiveSnapshot(ctx context.Context, tx pgx.Tx, runID string, epoch int
 			session_id = CASE WHEN coalesce(best.manifest->>'sessionId', '') <> '' THEN best.manifest->>'sessionId' ELSE r.session_id END,
 			snapshots_superseded = r.snapshots_superseded OR r.snapshot_id IS NOT NULL
 		FROM best
-		WHERE r.id = $1 AND r.current_epoch = $2 AND r.state <> 'terminated' AND r.snapshot_id IS DISTINCT FROM best.id
+		WHERE r.id = $1 AND r.current_epoch = $2 AND r.state IN `+activeRunStates+` AND r.snapshot_id IS DISTINCT FROM best.id
+		  AND EXISTS (SELECT 1 FROM placements p WHERE p.run_id = $1 AND p.epoch = $2
+			AND p.state IN `+promotablePlacementStates+` AND p.stop_requested_at IS NULL AND NOT p.snapshot_refused)
 		  AND NOT EXISTS (SELECT 1 FROM snapshots x WHERE x.run_id = $1 AND x.epoch = $2 AND NOT x.live)
-		  AND NOT EXISTS (SELECT 1 FROM placements p WHERE p.run_id = $1 AND p.epoch = $2 AND p.snapshot_refused)
-		  AND NOT EXISTS (SELECT 1 FROM snapshots c WHERE c.id = r.snapshot_id AND c.epoch = $2 AND c.created_at > best.created_at)
 		RETURNING best.id`, runID, epoch).Scan(&promoted)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
@@ -156,29 +183,56 @@ func promoteLiveSnapshot(ctx context.Context, tx pgx.Tx, runID string, epoch int
 	return promoted, err
 }
 
+// dropPendingLive gives up a placement's live snapshots not yet uploaded:
+// its exit snapshot is reported (the runner deleted their files first, so
+// none of them can become the Run's). Their blobs still on the host are
+// deleted (an upload under way is answered 410), and they are unavailable.
+func dropPendingLive(ctx context.Context, tx pgx.Tx, runID string, epoch int) error {
+	_, err := tx.Exec(ctx, `WITH gone AS (
+			UPDATE snapshots SET available = false
+			WHERE run_id = $1 AND epoch = $2 AND live AND NOT uploaded AND available
+			RETURNING manifest
+		)
+		UPDATE blobs b SET location = 'deleted', deleted_at = now()
+		FROM gone, jsonb_array_elements(coalesce(nullif(gone.manifest->'volumes', 'null'), '[]')) v
+		WHERE b.id = v->>'blobId' AND b.run_id = $1 AND b.epoch = $2 AND b.kind = 'volume' AND b.location = 'host'`, runID, epoch)
+	return err
+}
+
+// fallbackAge bounds how much older than a lost snapshot the live snapshot
+// a Run falls back to may be (fallBackToUploaded): twice the live snapshot
+// interval, at least an hour. An older one would quietly drop more work
+// than a person may want: the Run ends lost instead.
+func fallbackAge(every time.Duration) time.Duration {
+	return max(2*every, time.Hour)
+}
+
 // fallBackToUploaded points a Run whose snapshot will not be restored (it
-// was lost with its host before its upload finished) at the newest
-// snapshot, no newer than that one, that is uploaded and available (a live
-// one, most likely), with that snapshot's session (else the Run's: one the
-// adapter cannot resume starts afresh, lux.session.lost), and says so in a
-// snapshot.fallback event. "" when there is none (the Run keeps its
-// snapshot). The caller holds the Run's row.
-func fallBackToUploaded(ctx context.Context, tx pgx.Tx, tenantID, runID string, epoch int, why string) (string, error) {
+// was lost with its host before its upload finished) at the newest live
+// snapshot of the same placement that is uploaded and available, no newer
+// than the lost one and at most maxAge older, with that snapshot's session
+// ("" when it names none: a session the agent began after it is not in
+// it). A snapshot.fallback event says so. "" when there is none (the Run
+// keeps its snapshot). For resumePolicy auto alone: the caller checks. The
+// caller holds the Run's row.
+func fallBackToUploaded(ctx context.Context, tx pgx.Tx, tenantID, runID string, epoch int, maxAge time.Duration, why string) (string, error) {
 	var from *string
 	var to string
 	err := tx.QueryRow(ctx, `WITH best AS (
-			SELECT s.id, s.manifest FROM snapshots s JOIN runs r ON r.id = s.run_id
-			LEFT JOIN snapshots cur ON cur.id = r.snapshot_id
-			WHERE s.run_id = $1 AND s.uploaded AND s.available AND s.id IS DISTINCT FROM r.snapshot_id
-			  AND (cur.id IS NULL OR s.created_at <= cur.created_at)
-			ORDER BY s.epoch DESC, s.created_at DESC, s.id DESC LIMIT 1
+			SELECT s.id, s.manifest FROM runs r
+			JOIN snapshots cur ON cur.id = r.snapshot_id
+			JOIN snapshots s ON s.run_id = r.id AND s.epoch = cur.epoch
+			WHERE r.id = $1 AND cur.epoch = r.current_epoch AND s.id <> cur.id
+			  AND s.live AND s.uploaded AND s.available
+			  AND s.created_at <= cur.created_at AND s.created_at >= cur.created_at - $2::interval
+			ORDER BY s.created_at DESC, s.id DESC LIMIT 1
 		), old AS (SELECT snapshot_id FROM runs WHERE id = $1)
 		UPDATE runs r SET snapshot_id = best.id,
-			session_id = CASE WHEN coalesce(best.manifest->>'sessionId', '') <> '' THEN best.manifest->>'sessionId' ELSE r.session_id END,
+			session_id = coalesce(best.manifest->>'sessionId', ''),
 			snapshots_superseded = true
 		FROM best, old
 		WHERE r.id = $1
-		RETURNING old.snapshot_id, best.id`, runID).Scan(&from, &to)
+		RETURNING old.snapshot_id, best.id`, runID, interval(maxAge)).Scan(&from, &to)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}

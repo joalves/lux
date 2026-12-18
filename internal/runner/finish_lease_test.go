@@ -33,7 +33,9 @@ import (
 //     placement's, ctr-1); `rm -f` removes it by that id or the Run's
 //     container name, and `volume rm` its volume's file (failing while
 //     $0.failvolrm exists);
-//   - `rmi` records the image it removes in $0.rmi.
+//   - `rmi` records the image it removes in $0.rmi;
+//   - `pause` fails while $0.failpause exists, `unpause` while
+//     $0.failunpause exists.
 //
 // The placement's image is img, which lux pulled for t1.
 type finishFixture struct {
@@ -58,6 +60,8 @@ type finishFixture struct {
 	uploaded []string
 	// refuse: report types the fake luxd acks as refused.
 	refuse map[string]bool
+	// nack: report types the fake luxd nacks, with this error.
+	nack map[string]string
 }
 
 func newFinishFixture(t *testing.T) *finishFixture {
@@ -90,6 +94,8 @@ case "$1 $2" in
 "kill -s") echo "$4" >> "$0.killed" ;;
 "container inspect") [ -e "$0.inspect.$3" ] && cat "$0.inspect.$3" || exit 1 ;;
 "rmi "*) echo "$2" >> "$0.rmi" ;;
+"pause "*) [ -e "$0.failpause" ] && { echo "pause failed" >&2; exit 1; }; touch "$0.paused" ;;
+"unpause "*) [ -e "$0.failunpause" ] && { echo "unpause failed" >&2; exit 1; }; rm -f "$0.paused" ;;
 *) exit 1 ;;
 esac
 `
@@ -158,7 +164,12 @@ esac
 					f.volAtStatus = append(f.volAtStatus, err == nil)
 				}
 				refused := f.refuse[fr.Type]
+				nack, nacked := f.nack[fr.Type]
 				f.mu.Unlock()
+				if nacked {
+					r.conn.dispatch(ctx, proto.Frame{Type: proto.MsgNack, ID: fr.ID, Data: proto.Marshal(proto.Nack{Error: nack})})
+					continue
+				}
 				var ack []byte
 				if refused {
 					ack = proto.Marshal(proto.Ack{Refused: true})
