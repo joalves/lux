@@ -1147,8 +1147,8 @@ Run starts again (repeatable):
 
   --add-repo name=url[@ref][,ref=REF][,credential=SECRET][,path=/abs][,push=false]
 
-An @ after the URL's last / names the ref (https://host/o/r.git@main);
-git@host:o/r.git has none. ref=REF says it outright. A credential's value
+An @ after the URL's last / names the ref (https://host/o/r.git@main); the
+URL is http or https. ref=REF says it outright. A credential's value
 is found like the other secrets'. If the clone fails the Run goes on
 without it. The request id (--request-id, or generated) is printed on
 stderr as "request <id>", and marks the repository's git.clone event.

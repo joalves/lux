@@ -689,6 +689,80 @@ image:
 - A Run whose tenant has no grant, or whose host's `lux-runner` predates
   this feature, gets no token.
 
+### Registry access
+
+`registry.access` asks for access to repositories of the operator's
+registry beyond pulling the Run's own image: the paths an integration
+(a CI bridge, a bot) needs its Run to read and push.
+
+> **Recorded and validated only.** luxd checks the request and records it
+> with the Run. No credential reaches the container, the runner or the
+> workload yet, and no AWS role is assumed: that is a later release. A Run
+> must not rely on it to pull or push today.
+
+```yaml
+registry:
+  access:
+    read: [base/*, widgets/*]
+    push: [widgets/cache/feature-x]
+```
+
+- **Who may set it.** Only a service account's key whose account the
+  operator gave a ceiling ([operations](operations.md#registry-access-ceilings)).
+  The match is on the key's authenticated service account, never on
+  anything in the request; the operator configures no tenant, since an
+  account belongs to one tenant and so implies it. A person's key, an operator's, or
+  another account's is refused with 403 `registry_access_denied`, as is
+  any Run when the operator configured no integration. Omitted, nothing
+  changes: the Run is a legacy Run with no grant.
+- **Paths are relative** to the integration's repository prefix, which the
+  operator sets; `widgets/app` above is
+  `<host>/<repo_prefix>/widgets/app`. A path names no host, tag or digest.
+- **Grammar.** Segments of lowercase ASCII letters and digits, with single
+  `.`, `_` or `-` between them (`[a-z0-9]+(?:[._-][a-z0-9]+)*`), joined by
+  `/`. An entry is an exact repository path, or a literal path followed by
+  `/*`, meaning every repository below it, at any depth: `team/*` matches
+  `team/a` and `team/a/b`, never `team` itself nor `teamx/a`. Refused: a
+  leading or trailing `/` (but the final `/*`), empty segments, `.` and
+  `..`, whitespace, uppercase, `%`, `:`, `\`, `{}`, `$`, `?`, `@`, `*`
+  anywhere else, control characters, a first segment with a `.` or
+  `localhost` (a registry host), more than 32 entries per list, and an
+  entry over 256 characters. Entries are checked as sent, never trimmed or
+  lowercased into validity.
+- **Canonical form.** luxd sorts each list, removes duplicates and drops
+  an entry another entry already covers (`a/*` covers `a/b` and `a/b/*`,
+  not `a`). An empty list is allowed: `{read: [], push: []}` opts in with
+  no grant.
+- **push needs read.** Every `push` entry must lie within the request's
+  own `read` (an image push reads it too); otherwise 422 `invalid_spec`.
+- **Within the ceiling, or not at all.** Every `read` entry must lie
+  within the integration's `read` ceiling and every `push` within its
+  `push` ceiling: equal to an entry, or under one ending in `/*`. A `/*`
+  request fits only a `/*` ceiling (`x/*` fits `x/*`, not exact `x`). One
+  entry outside refuses the whole Run with 403 `registry_access_denied`,
+  each such entry in `details`; nothing is narrowed or dropped.
+- **Size.** luxd compiles the grant into a session policy that will scope
+  the credential later. Over 2,048 bytes it is refused with 422
+  `registry_policy_too_large`: ask for fewer or broader paths. The full
+  name `<repo_prefix>/<path>` must also fit ECR's 256 characters (422
+  `invalid_spec`).
+- **Reading it back.** `GET /v1/runs/{id}`, and each Run in `GET /v1/runs`,
+  shows the recorded grant as `registryAccess`: the canonical `read` and `push`, the submitting
+  `serviceAccountId` (fixed for the Run's life), and a `revision`, 0 at
+  submit. It is not part of the stored `spec`. No credential is ever
+  shown or stored.
+- A replay with the same `Idempotency-Key` must carry the same canonical
+  grant (409 `idempotency_conflict` otherwise). It is checked against the
+  ceiling as it is now, before the earlier Run is looked up: after the
+  operator narrows the ceiling below the grant, or removes the
+  integration, the replay gets 403 `registry_access_denied`, not the Run
+  the first submit made.
+- Errors found after canonicalisation (a `push` entry outside `read`, an
+  entry outside the ceiling, a full name too long) quote the entry, with
+  no list index: the canonical list's order is not the one sent. Invalid
+  entries are reported before it, with the index as sent
+  (`registry.access.read[0]`).
+
 ### A shared build cache
 
 `image.build.cache` names a registry repository, with no tag, where hosts
@@ -857,6 +931,13 @@ ownership boundary and fallback behavior.
 A placement's `oom` attribution uses cumulative Run-limit pressure over
 that placement and an exited workload's SIGKILL/137, not a nested limit's
 own count; see the attribution caveats in [out of memory](podman.md#out-of-memory).
+A process the OOM killer takes at the Run's limit while the container runs
+on (the agent, say, while the shim survives) is a `memory.oom_kill` event
+(`count`, `limitBytes`) within about two seconds; the Run is not stopped.
+It is counted on the killed process's cgroup: a host-wide OOM kill of the
+agent is reported too, a kill inside a nested container is not. Delivery
+is at least once (a runner crash can resend the same epoch and `count`
+once; dedup on them) ([out of memory](podman.md#out-of-memory)).
 
 ## Images with the prompt
 
@@ -1086,6 +1167,27 @@ starts:
    container**: not in the environment, not in `.git/config`, and not on
    the host's disk. A `url` that carries credentials (`https://user:tok@…`)
    is refused; use `credential:`.
+   The `url` must be `http://` or `https://` with a host: not a local path,
+   `file://`, `ssh://`, `git@host:…`, `git://` or `ext::`. The runner
+   only sends credentials as an HTTP header, and it runs git on the host.
+   Hostnames must be ASCII (use Punycode for internationalized names).
+   Use the final repository URL: the runner's Git commands do not follow
+   HTTP redirects. If a repository has moved, configure its new URL directly.
+   The host must not be `localhost`, and literal loopback, link-local or
+   unspecified addresses (`127.0.0.1`, `::1`, `169.254.169.254`, `fe80::…`,
+   `0.0.0.0`) are refused. An IPv4 host must be a dotted quad. Private
+   addresses (`10.0.0.5:8080`) are allowed. These literal-address checks
+   do not enforce policy on the IPs a hostname resolves to. The runner
+   fetches from the host, outside the Run's egress rules. An invalid `url`
+   is a 422 `invalid_spec` naming `git.repositories[i].url`. A Run stored
+   before these rules may carry such a `url`. A resume that validates the
+   stored spec again (one that adds repositories, or declares or removes
+   secrets) is refused with that 422 before any Git work. Otherwise the
+   runner checks the `url` again before any Git command that talks to it,
+   and allows only the http and https transports, so that repository's
+   clone from its remote, sync or push fails. A checkout made from a
+   checkpoint, or already on the volume, needs no remote and is kept; a
+   sync or push of it fails.
 4. On a **resume**, the checkout is already on the restored volume and is
    left exactly as the workload left it, unless the resume asks for a
    [sync](#syncing-checkouts).

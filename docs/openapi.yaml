@@ -2743,6 +2743,31 @@ components:
           description: Names the push in its git.push event. Generated if absent.
           type: string
       type: object
+    Registry:
+      additionalProperties: false
+      properties:
+        access:
+          $ref: "#/components/schemas/RegistryAccess"
+          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). Recorded and validated only: no credential reaches the container yet."
+      type: object
+    RegistryAccess:
+      additionalProperties: false
+      properties:
+        push:
+          description: Paths the Run may push to; each must also be within read. At most 32.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        read:
+          description: Paths the Run may pull from. At most 32.
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+      type: object
     RegistryAuth:
       additionalProperties: false
       properties:
@@ -3047,6 +3072,9 @@ components:
         poolId:
           description: That pool's id.
           type: string
+        registryAccess:
+          $ref: "#/components/schemas/RunRegistry"
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
         resize:
           $ref: "#/components/schemas/Resize"
           description: "When it asked to change resources: what it asked for and what the Run has from now on."
@@ -3350,6 +3378,9 @@ components:
         poolId:
           description: That pool's id.
           type: string
+        registryAccess:
+          $ref: "#/components/schemas/RunRegistry"
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
         resumable:
           description: "Whether POST /v1/runs/{id}/resume without fromSnapshot would be accepted: its state is stopped, lost, failed or succeeded, its resumePolicy is not never, and it is not left with only a refused snapshot report. The same test as GET /v1/runs?resumable=true. As of this answer: a Run being stopped is not resumable until it is stopped."
           type: boolean
@@ -3630,6 +3661,30 @@ components:
           format: date-time
           type: string
       type: object
+    RunRegistry:
+      additionalProperties: false
+      properties:
+        push:
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        read:
+          description: "Canonical: sorted, deduplicated, without entries another subsumes."
+          items:
+            type: string
+          type:
+            - array
+            - "null"
+        revision:
+          description: 0 as submitted; a later re-scope raises it.
+          format: int64
+          type: integer
+        serviceAccountId:
+          description: The integration's service account that submitted it; never changes.
+          type: string
+      type: object
     RunServer:
       additionalProperties: false
       properties:
@@ -3782,6 +3837,9 @@ components:
           $ref: "#/components/schemas/Network"
         placement:
           $ref: "#/components/schemas/Placement"
+        registry:
+          $ref: "#/components/schemas/Registry"
+          description: "Registry repository access granted to the Run by its integration (docs/runspec.md#registry-access). Not stored in the spec: GET /v1/runs/{id} shows it as registryAccess."
         resources:
           $ref: "#/components/schemas/Resources"
           description: "What the Run gets, and the scheduler reserves on its host. Unset fields take luxd's defaults: cpus 2, memory 8Gi, disk 20Gi, pids 4096, diskGrace 0, unless its operator changed them (LUX_DEFAULT_CPUS, LUX_DEFAULT_MEMORY, LUX_DEFAULT_DISK, LUX_DEFAULT_PIDS, LUX_DEFAULT_DISK_GRACE). disk bounds the writable layer plus state volumes: a Run over it for longer than diskGrace, or at twice it, is stopped and fails."
@@ -4580,6 +4638,9 @@ components:
         poolId:
           description: That pool's id.
           type: string
+        registryAccess:
+          $ref: "#/components/schemas/RunRegistry"
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
         resumable:
           description: "Whether POST /v1/runs/{id}/resume without fromSnapshot would be accepted: its state is stopped, lost, failed or succeeded, its resumePolicy is not never, and it is not left with only a refused snapshot report. The same test as GET /v1/runs?resumable=true. As of this answer: a Run being stopped is not resumable until it is stopped."
           type: boolean

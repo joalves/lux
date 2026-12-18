@@ -74,6 +74,9 @@ type runState struct {
 	// LiveSnapshotSec: the assignment's (live snapshots), kept for a
 	// placement re-adopted after a runner restart.
 	LiveSnapshotSec int64 `json:"liveSnapshotSec,omitempty"`
+	// OOMKillsReported: the highest memory.oom_kill count of this
+	// placement luxd has acked, so a re-read output file reports no more.
+	OOMKillsReported int64 `json:"oomKillsReported,omitempty"`
 }
 
 type volumeRef struct {

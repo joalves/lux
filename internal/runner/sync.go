@@ -94,6 +94,18 @@ const oldShim = "this Run's lux-shim predates sync modes; resume it to update"
 // (SyncBases, else GitBases); full: the whole history, the retry for a
 // checkout that lacks its base.
 func (p *placement) prepareSync(ctx context.Context, sp spec.RunSpec, refs []proto.SyncRef, requestID string, full bool) (*proto.SyncArgs, []proto.SyncResult) {
+	return p.prepareSyncFrom(ctx, sp, refs, requestID, full, false)
+}
+
+// prepareResumeSync is prepareSync for a resume's sync, before the
+// container exists: the restored checkouts are not changing, so on a host
+// with no mirror of a repository its bundle borrows the checkout's
+// objects instead of cloning one (gitws.SyncBundleFrom).
+func (p *placement) prepareResumeSync(ctx context.Context, sp spec.RunSpec, refs []proto.SyncRef) (*proto.SyncArgs, []proto.SyncResult) {
+	return p.prepareSyncFrom(ctx, sp, refs, "", false, true)
+}
+
+func (p *placement) prepareSyncFrom(ctx context.Context, sp spec.RunSpec, refs []proto.SyncRef, requestID string, full, fromCheckout bool) (*proto.SyncArgs, []proto.SyncResult) {
 	if len(refs) == 0 {
 		return nil, nil
 	}
@@ -140,8 +152,19 @@ func (p *placement) prepareSync(ctx context.Context, sp spec.RunSpec, refs []pro
 			r := p.gitRepo(*repo)
 			r.Ref = ref.Ref
 			name := ref.Repo + ".bundle"
-			t, berr := p.r.git.SyncBundle(ctx, r, bases[ref.Repo], filepath.Join(rt, syncDir, sub, name))
+			checkout := ""
+			if fromCheckout {
+				// Resolved as a clone's is: never through a symlink out of
+				// its volume. Unresolvable: through the mirror, as before.
+				if _, dir, cerr := p.checkoutDir(repo.Path); cerr == nil {
+					checkout = dir
+				}
+			}
+			t, berr := p.r.git.SyncBundleFrom(ctx, r, bases[ref.Repo], checkout, filepath.Join(rt, syncDir, sub, name))
 			if berr == nil {
+				if t.Seeded {
+					p.logf("sync bundled from the restored checkout, no mirror on this host", "repo", ref.Repo)
+				}
 				args.Repos = append(args.Repos, proto.SyncRepo{Name: ref.Repo, Path: repo.Path, Ref: ref.Ref, Mode: ref.Mode, Commit: t.Commit,
 					Branch: t.Branch, Bundle: proto.ShimRunDir + "/" + syncDir + "/" + sub + "/" + name, Base: t.Base})
 				continue

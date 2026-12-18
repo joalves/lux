@@ -274,36 +274,55 @@ func (s *Shim) delegateAt(root string, probe func(int) error) {
 	}
 }
 
-func (s *Shim) placementMemoryOOM(root string) *int64 {
-	n := memoryOOM(filepath.Join(root, "memory.events.local"))
+// runMemoryEvents are the memory.events.local files of the cgroups that
+// enforce the Run's own memory limit: the root's, plus workload/main's
+// when delegated. A nested container's limit is its own cgroup's.
+func (s *Shim) runMemoryEvents(root string) []string {
+	paths := []string{filepath.Join(root, "memory.events.local")}
 	if s.workCgroup != nil {
-		leaf := memoryOOM(filepath.Join(root, mainCgroup, "memory.events.local"))
-		if n == nil || leaf == nil {
+		paths = append(paths, filepath.Join(root, mainCgroup, "memory.events.local"))
+	}
+	return paths
+}
+
+func (s *Shim) placementMemoryOOM(root string) *int64 {
+	var sum int64
+	for _, p := range s.runMemoryEvents(root) {
+		n := memoryOOM(p)
+		if n == nil {
 			return nil
 		}
-		*n += *leaf
+		sum += *n
 	}
-	return n
+	return &sum
 }
 
 // memoryOOM reads the cumulative local oom count, or nil if unavailable.
 func memoryOOM(path string) *int64 {
-	f, err := os.Open(path)
+	n, err := memoryEvent(path, "oom")
 	if err != nil {
 		return nil
+	}
+	return &n
+}
+
+// memoryEvent reads one counter of a memory.events(.local) file.
+func memoryEvent(path, key string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		k, v, ok := strings.Cut(sc.Text(), " ")
-		if !ok || k != "oom" {
+		if !ok || k != key {
 			continue
 		}
-		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil {
-			return nil
-		}
-		return &n
+		return strconv.ParseInt(strings.TrimSpace(v), 10, 64)
 	}
-	return nil
+	if err := sc.Err(); err != nil {
+		return 0, err
+	}
+	return 0, fmt.Errorf("%s: no %s", path, key)
 }

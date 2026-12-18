@@ -301,11 +301,13 @@ starts again (see [Git](runspec.md#git)):
 
 ```bash
 lux resume run_x --add-repo two=https://github.com/o/two.git@main,credential=GIT_TOKEN
-lux resume run_x --add-repo docs=git@github.com:o/docs.git,ref=v2,push=false --request-id r-1
+lux resume run_x --add-repo docs=https://github.com/o/docs.git,ref=v2,push=false --request-id r-1
 ```
 
-- An `@` names the ref only after the URL's last `/` and `:`, so
-  `git@github.com:o/r.git` has none. `ref=` names it explicitly (don't use both).
+- The URL is `http://` or `https://` (see [Git](runspec.md#git)); luxd
+  refuses `git@host:…`, `ssh://`, local paths and the runner's own host.
+- An `@` names the ref only after the URL's last `/` and `:`.
+  `ref=` names it explicitly (don't use both).
 - A new `credential` is a secret the runner alone uses, and its value is
   found like any other secret's.
 - The name must be new (422 otherwise). A Run already resuming refuses an

@@ -385,6 +385,7 @@ tenants = ["*"]         # tenant ids, or "*" for every tenant (the default)
 | `LUX_REGISTRY_PROVIDER` | — | Who mints the tokens: `ecr`. |
 | `LUX_REGISTRY_HOST` | — | The registry's host, with an optional port, as `auth.json` keys it. |
 | `LUX_REGISTRY_GRANTS` | — | JSON array replacing every `[[registry.grants]]`, e.g. `[{"owner":"acme","tenants":["ten_…"]}]`. |
+| `LUX_REGISTRY_INTEGRATIONS` | — | JSON object replacing every `[registry.integrations.<name>]` ([access ceilings](#registry-access-ceilings)). |
 
 To turn the feature off, remove the whole `[registry]` section (with its
 provider's section) and every `LUX_REGISTRY_*` variable. As everywhere in
@@ -394,7 +395,8 @@ a host in the file.
 Refused at startup: any `[registry]` setting without a `provider`, an
 unknown provider, a provider without its section or a section for another
 provider, a missing host or one that is not a registry host (a scheme or a
-path), no grants, an owner outside `[a-z0-9._-]`, a duplicate owner, an
+path), no grants (unless only [integrations](#registry-access-ceilings)
+are configured), an owner outside `[a-z0-9._-]`, a duplicate owner, an
 empty `tenants` list, and whatever the provider refuses (below).
 
 How it works. Before luxd sends an assignment to a runner (one advertising
@@ -462,9 +464,10 @@ be `<account>.dkr.ecr.<region>.amazonaws.com` (`.com.cn` in China).
 | `LUX_REGISTRY_ECR_PULL_ROLE_ARN` | — | `[registry.ecr] pull_role_arn`: the pull role luxd assumes (`arn:<partition>:iam::<account>:role/<name>`). |
 
 Refused at startup, besides the general checks: a host that is not a
-private ECR registry, a missing or mismatched region, a role ARN that is
-not an IAM role, and an owner over 50 characters (it is part of the STS
-session name). The flat `[registry] region` and `pull_role_arn` keys and
+private ECR registry, a missing or mismatched region, a missing pull role
+ARN when there are grants, a pull role ARN that is not an IAM role, and
+an owner over 50 characters (it is part of the STS session name). The
+flat `[registry] region` and `pull_role_arn` keys and
 `LUX_REGISTRY_REGION` / `LUX_REGISTRY_PULL_ROLE_ARN` are refused with a
 message naming their place under `[registry.ecr]`.
 
@@ -549,6 +552,70 @@ policy) takes effect for new tokens only. A token already issued stays
 valid until it expires: at most the session's hour, or ECR's 12 hours if
 ECR does not bound it by the session. To cut access at once, revoke the
 pull role's active sessions (IAM "Revoke active sessions").
+
+### Registry access ceilings
+
+Optional, off by default. `[registry.integrations.<name>]` lets one
+service account's Runs ask for `registry.access`
+([the RunSpec](runspec.md#registry-access)): repository paths of the
+operator's ECR registry to read and push. Each integration (a CI bridge,
+a bot) chooses its own paths per Run; the operator sets only the most it
+may ever ask for. Without any integration, every Run carrying
+`registry.access` is refused (403 `registry_access_denied`).
+
+**This release only validates and records grants.** No credential is
+minted or delivered to containers, and luxd makes no AWS call for them;
+the container role is named now so that grants can be checked against
+it, and is used in a later release.
+
+```toml
+[registry.integrations.lux-gha]
+service_account_id = "sa_…"        # the integration's service account
+repo_prefix = "lux-gha/acme"       # every path is <host>/<repo_prefix>/<path>
+read = ["base/*", "acme/*"]        # the most a Run may read
+push = ["acme/*"]                  # the most a Run may push; within read
+container_role_arn = "arn:aws:iam::<account>:role/<name>"
+```
+
+| Key | |
+| --- | --- |
+| `service_account_id` | The service account (`sa_…`) whose keys may submit grants. Matched on the authenticated key's account, never on a name or label in the request. At most one integration per account. |
+| `repo_prefix` | An exact path; requests are relative to it. |
+| `read`, `push` | Required lists (`[]` allowed) of exact paths or `stem/*`, in the RunSpec's grammar, at most 32 each. Every `push` entry must be within `read`. |
+| `container_role_arn` | `arn:aws:iam::<account>:role/<name>`, in the registry host's account. |
+
+`LUX_REGISTRY_INTEGRATIONS` replaces the whole table with a JSON object of
+the same, e.g. `{"lux-gha":{"service_account_id":"sa_…","repo_prefix":"lux-gha/acme","read":["acme/*"],"push":[],"container_role_arn":"arn:aws:iam::…"}}`.
+The region is `[registry.ecr] region`; the host, `[registry] host`.
+
+Integrations alone need only `[registry] provider = "ecr"`, `host` and
+`[registry.ecr] region`. `[[registry.grants]]` and `pull_role_arn` are
+needed only for [pull credentials](#registry-pull-credentials): without
+grants, luxd mints nothing and pulls Runs' images exactly as with no
+`[registry]` at all. With grants, the pull side is unchanged by
+integrations. A `pull_role_arn` set without grants is still validated,
+but unused. Integrations support the `aws` partition only: a China
+(`.amazonaws.com.cn`) or GovCloud (`us-gov-*`) host is refused.
+
+Refused at startup, naming the key: integrations without `[registry]`
+provider `ecr`, an empty table, a name outside `[a-z0-9_-]` (no `.`: in
+TOML `[registry.integrations.a.b]` is a nested table), a missing
+or non-`sa_` account id, two integrations for one account, an invalid
+prefix or list entry, a missing list, more than 32 entries, a `push` entry
+outside `read`, a `<repo_prefix>/<path>` longer than 256 characters, a
+registry host outside the `aws` partition, and a role ARN that is not an
+`aws`-partition IAM role in the registry's account. Problems with a list
+entry name its index as written; those found after luxd sorts and
+deduplicates the list (a `push` entry outside `read`, a name too long)
+quote the entry instead.
+
+A Run's grant is fixed when it is submitted, with the tenant and service
+account that submitted it and a revision (0); later changes to the
+ceiling do not rewrite recorded grants. Removing an integration refuses
+new grants from its account, and so does narrowing it for paths now
+outside: an `Idempotency-Key` replay of an earlier submit is checked
+against the current ceiling too, and gets 403 rather than the Run it made
+([the RunSpec](runspec.md#registry-access)).
 
 ## Where bytes live
 

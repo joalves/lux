@@ -3,13 +3,15 @@ import { Card, compareMoney, Meter, Money, Person, SegmentedControl, Table, type
 import { api, useQuery, type CostByOwnerRow } from "../../api/index.ts";
 import { useScope } from "../scope.tsx";
 import { ErrorBlock } from "./common.tsx";
+import { showFamily } from "./costView.ts";
 import { totalsByCurrency } from "./memberMoney.ts";
 
 /** Overview › Cost: each person and service account, or service accounts folded into their owner. */
 export function MemberCost() {
-  const { apiTenant, range } = useScope();
+  const { apiTenant, range, costShow } = useScope();
   const [by, setBy] = useState<"member" | "owner">("member");
-  const q = useQuery(`costs:people@${apiTenant ?? ""}:${range}:${by}`, (s) => api.costsByOwner(apiTenant, by, range, s));
+  // Overview's show (All / Compute / External) filters these rows like the rest of the tab.
+  const q = useQuery(`costs:people@${apiTenant ?? ""}:${range}:${by}:${costShow}`, (s) => api.costsByOwner(apiTenant, by, range, s, showFamily(costShow)));
   const rows = q.data?.totals ?? [];
   // Each currency's total once (not per row: 3,000 rows made the share
   // column quadratic); a share is within its row's currency.
@@ -27,7 +29,7 @@ export function MemberCost() {
   const sorted = useMemo(() => [...rows].sort((a, b) => a.currency.localeCompare(b.currency) || compareMoney(b.amount, a.amount)), [rows]);
   return (
     <Card flush title="Cost by member" subtitle={by === "member" ? "people and service accounts, each on its own row · list prices" : "each service account folded into its owner · list prices"} actions={<SegmentedControl label="Cost attribution" value={by} onChange={setBy} options={[{ value: "member", label: "By member" }, { value: "owner", label: "By owner" }]} />}>
-      {q.error && !q.data ? <ErrorBlock error={q.error} onRetry={q.refetch} compact /> : <Table columns={cols} rows={sorted} rowKey={(r) => `${r.key}:${r.currency}`} loading={q.loading} empty="No member cost reported yet." />}
+      {q.error && !q.data ? <ErrorBlock error={q.error} onRetry={q.refetch} compact /> : <Table columns={cols} rows={sorted} rowKey={(r) => `${r.key}:${r.currency}`} loading={q.loading} empty={costShow === "all" ? "No member cost reported yet." : `No ${costShow} cost reported for any member.`} />}
     </Card>
   );
 }

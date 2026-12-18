@@ -30,6 +30,7 @@ type RunSpec struct {
 	Workload  Workload          `json:"workload" yaml:"workload"`
 	Init      *Init             `json:"init,omitempty" yaml:"init,omitempty"`
 	Env       map[string]string `json:"env,omitempty" yaml:"env,omitempty"`
+	Registry  *Registry         `json:"registry,omitempty" yaml:"registry,omitempty" doc:"Registry repository access granted to the Run by its integration (docs/runspec.md#registry-access). Not stored in the spec: GET /v1/runs/{id} shows it as registryAccess."`
 	Secrets   []Secret          `json:"secrets,omitempty" yaml:"secrets,omitempty"`
 	Git       *Git              `json:"git,omitempty" yaml:"git,omitempty"`
 	Volumes   []Volume          `json:"volumes,omitempty" yaml:"volumes,omitempty"`
@@ -709,6 +710,21 @@ func (s *RunSpec) Normalize(d Defaults) error {
 		}
 	}
 
+	if s.Registry != nil {
+		if s.Registry.Access == nil {
+			fail("registry.access is required in registry")
+		} else {
+			canon, problems := s.Registry.Access.Canonical("registry.access")
+			if len(problems) == 0 {
+				problems = canon.PushOutsideRead("registry.access")
+			}
+			errs = append(errs, problems...)
+			if len(problems) == 0 {
+				s.Registry.Access = &canon
+			}
+		}
+	}
+
 	seen := map[string]bool{}
 	for i := range s.Secrets {
 		sec := &s.Secrets[i]
@@ -807,12 +823,22 @@ func (s *RunSpec) Normalize(d Defaults) error {
 				// It would end up in the checkout's config, the snapshot and
 				// logs: credentials go through `credential`, never the URL.
 				fail("git.repositories[%d].url must not carry credentials: use credential: <secret name>", i)
+			} else if r.URL != "" {
+				if problem := GitRemoteProblem(r.URL); problem != "" {
+					fail("git.repositories[%d].url: %s", i, problem)
+				}
 			}
 			if r.Ref == "" {
 				r.Ref = "HEAD"
 			}
 			if r.Path == "" {
 				r.Path = "/workspace/repos/" + r.Name
+			}
+			// The runner writes the checkout's path into git files (a
+			// line of objects/info/alternates): a control character in it
+			// could add lines of the tenant's choosing.
+			if strings.ContainsFunc(r.Path, func(c rune) bool { return c < 0x20 || c == 0x7f }) {
+				fail("git.repositories[%d].path %q must not contain control characters", i, r.Path)
 			}
 			r.Path = path.Clean(r.Path)
 			for j, v := range s.Volumes {
@@ -1254,9 +1280,73 @@ func ValidRegistry(r string) bool {
 		return false
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		return ip.Is4() && !ip.IsLoopback() && !ip.IsUnspecified() && !ip.IsLinkLocalUnicast()
+		return ip.Is4() && !runnerLocalIP(ip)
 	}
 	return hostLabelsRe.MatchString(host)
+}
+
+// runnerLocalIP: an address that, dialed by the runner, reaches the host
+// itself or its link (a metadata service at 169.254.169.254), not the
+// internet or the Run's private network.
+func runnerLocalIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsLinkLocalUnicast()
+}
+
+// GitRemoteProblem is why the runner will not fetch from or push to a git
+// repository's url, or "". The runner runs git as root on the host, outside
+// the Run's egress rules, and passes credentials only as an HTTP header:
+// so http or https only (not a path or file://, which read the host's own
+// repositories; not ext::, which runs a command; not ssh or git), with a
+// host that is not literally localhost or a loopback, link-local or
+// unspecified address. It does not check the IPs a hostname resolves to.
+// Used by Normalize and again by the runner for stored specs.
+func GitRemoteProblem(raw string) string {
+	// The scheme literally, as git reads it: git picks its transport from
+	// the string, not from what Go makes of it.
+	if !strings.HasPrefix(raw, "http:") && !strings.HasPrefix(raw, "https:") {
+		return "need an http or https URL (no local path, file://, ssh, git:// or ext::)"
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "malformed HTTP(S) URL: invalid URL syntax"
+	}
+	if !strings.HasPrefix(raw, u.Scheme+"://") || u.Opaque != "" {
+		return "malformed HTTP(S) URL: expected http:// or https:// with a host"
+	}
+	host := u.Hostname()
+	if strings.TrimSuffix(host, ".") == "" {
+		return "malformed HTTP(S) URL: missing host"
+	}
+	if u.User != nil {
+		return "must not carry credentials: use credential: <secret name>"
+	}
+	// Check before case folding: Go and Git's HTTP client need not
+	// interpret a Unicode hostname the same way.
+	for i := 0; i < len(host); i++ {
+		if host[i] >= 0x80 {
+			return "the host must be ASCII: use Punycode for internationalized names"
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "the host must not be localhost: the runner fetches from the host itself, outside the Run's egress rules"
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if runnerLocalIP(ip) {
+			return "the host must not be a loopback, link-local or unspecified address: the runner fetches from the host itself, outside the Run's egress rules"
+		}
+		return ""
+	}
+	// A name whose last label is a number is an IPv4 address in one of the
+	// forms the resolver also takes (127.1, 2130706433, 0x7f.1, 0177.0.0.1):
+	// only the dotted quad is checked, so only it is accepted. No top-level
+	// domain is numeric.
+	labels := strings.Split(host, ".")
+	if last := labels[len(labels)-1]; last != "" && (strings.Trim(last, "0123456789") == "" || strings.HasPrefix(last, "0x")) {
+		return "write an IPv4 host as a dotted quad (10.0.0.5)"
+	}
+	return ""
 }
 
 // validCacheRepo is a repository with its registry (see ValidRegistry)

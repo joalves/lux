@@ -558,7 +558,10 @@ type ImageResolution = proto.ImageResolution
 const runColumns = `r.id, rt.name, r.name, r.labels, r.state, r.state_reason, r.activity, r.exit_code, r.current_epoch,
 	r.session_id, r.snapshot_id, r.spec, r.image_resolved, r.secrets, r.created_at, r.first_scheduled_at, r.first_started_at, r.finished_at,
 	coalesce(rh.name, ''), coalesce(rp.host_id, ''), coalesce(rpool.name, ''), coalesce(r.pool_id, ''), rr.seconds, rr.since,
-	rpt.wait, rpt.start, rpt.placing, r.requested_resources, r.resolved_size, ` + runRaiseColumns + `, CASE WHEN r.resolved_size IS NOT NULL THEN rpool.shape END, ` + timeoutRemainingSQL + `, ` + resumableSQL + `, ` + runOwnerSQL + `, ` + stageColumns
+	rpt.wait, rpt.start, rpt.placing, r.requested_resources, r.resolved_size, ` + runRaiseColumns + `, CASE WHEN r.resolved_size IS NOT NULL THEN rpool.shape END, ` + timeoutRemainingSQL + `, ` + resumableSQL + `, ` + runOwnerSQL + `, ` + runRegistryColumns + `, ` + stageColumns
+
+// runRegistryColumns: the Run's recorded registry grant (096).
+const runRegistryColumns = `r.registry_access, r.registry_access_revision, coalesce(r.registry_service_account_id, '')`
 
 // runOwnerSQL: the Run r's owner, as an Owner (JSON), or NULL.
 const runOwnerSQL = `coalesce(
@@ -644,10 +647,14 @@ func scanRun(row pgx.Row) (*Run, error) {
 	var size *string
 	var raisedFrom, raisedFor string
 	var shape *PoolShape
+	var registry *spec.RegistryAccess
+	var registryRev int
+	var registrySA string
 	err := row.Scan(append([]any{&r.ID, &r.Tenant, &r.Name, &r.Labels, &r.State, &r.StateReason, &r.Activity, &r.ExitCode, &r.Epoch,
 		&r.SessionID, &r.SnapshotID, &r.Spec, &r.Image, &r.Secrets, &r.CreatedAt, &r.ScheduledAt, &r.StartedAt, &r.FinishedAt, &r.Host, &r.HostID,
 		&r.Pool, &r.PoolID, &r.RuntimeSeconds, &r.RuntimeSince, &r.PlacementWaitSeconds, &r.PlacementStartSeconds, &r.Placing,
-		&requested, &size, &raisedFrom, &raisedFor, &shape, &r.TimeoutRemainingSeconds, &r.Resumable, &r.Owner},
+		&requested, &size, &raisedFrom, &raisedFor, &shape, &r.TimeoutRemainingSeconds, &r.Resumable, &r.Owner,
+		&registry, &registryRev, &registrySA},
 		stage.scanTargets()...)...)
 	// resolved_size is shown only while it names a size of the pool's
 	// current ladder with the Run's resources: a removed or changed shape
@@ -662,6 +669,9 @@ func scanRun(row pgx.Row) (*Run, error) {
 			r.Sizing.Resolved = &SizeResolved{Size: *size, CPUs: res.CPUs, Memory: res.Memory, Disk: res.Disk}
 			r.Sizing.RaisedFrom, r.Sizing.RaisedFor = raisedFrom, raisedFor
 		}
+	}
+	if registry != nil {
+		r.Registry = &RunRegistry{Read: nonNilList(registry.Read), Push: nonNilList(registry.Push), Revision: registryRev, ServiceAccountID: registrySA}
 	}
 	r.PlacementSeconds = r.PlacementWaitSeconds + r.PlacementStartSeconds
 	if r.Spec.Timeout.Duration > 0 {
@@ -730,6 +740,13 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 	if err := s.checkMCPNotControlPlane(ctx, sp); err != nil {
 		return nil, err
 	}
+	// The grant is the Run's, not its spec's: kept out of the spec the
+	// runner gets, recorded with the principal it was checked against.
+	registry, err := s.checkRegistryAccess(p, sp)
+	if err != nil {
+		return nil, err
+	}
+	sp.Registry = nil
 	stored, refs, values := sp.SplitSecrets()
 	if in.ValidateOnly {
 		// Values are never required for a validation: only names and
@@ -744,7 +761,11 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 	run := &Run{}
 	created := false
 	id := ids.New(ids.Run)
-	err := s.db.Tx(ctx, store.Tenant(p.TenantID), func(tx pgx.Tx) error {
+	var registryTenant, registrySA string
+	if registry != nil {
+		registryTenant, registrySA = p.TenantID, p.ServiceAccountID
+	}
+	err = s.db.Tx(ctx, store.Tenant(p.TenantID), func(tx pgx.Tx) error {
 		if p.ServiceAccountID != "" {
 			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('lux_keys:' || $1 || ':' || $2))`, p.TenantID, p.ServiceAccountID); err != nil {
 				return err
@@ -762,6 +783,9 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 			existing, err := runByIdempotencyKey(ctx, tx, idem)
 			if err == nil {
 				run = existing
+				if err := checkRegistryReplay(existing, registry); err != nil {
+					return err
+				}
 				return checkReplay(existing, raw)
 			}
 			if !errors.Is(err, pgx.ErrNoRows) {
@@ -793,9 +817,12 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 		var prompt []spec.Attachment
 		stored, prompt = splitPromptAttachments(stored)
 		_, err = tx.Exec(ctx, `INSERT INTO runs (id, tenant_id, name, labels, spec, secrets, state, idempotency_key, pool_id, needs_host_since, prompt_attachments,
-				submitted_by_key, submitted_by_email, requested_resources, resolved_size, owner_user_id, owner_sa_id)
-			VALUES ($1, $2, $3, $4, $5, $6, 'submitted', $7, $8, now(), $9, nullif($10, ''), nullif($11, ''), $12, $13, nullif($14, ''), nullif($15, ''))`,
-			id, p.TenantID, sp.Name, nonNilMap(sp.Labels), stored, refs, idemArg, rp.ID, prompt, p.KeyID, p.Email, requested, size, p.UserID, p.ServiceAccountID)
+				submitted_by_key, submitted_by_email, requested_resources, resolved_size, owner_user_id, owner_sa_id,
+				registry_access, registry_tenant_id, registry_service_account_id)
+			VALUES ($1, $2, $3, $4, $5, $6, 'submitted', $7, $8, now(), $9, nullif($10, ''), nullif($11, ''), $12, $13, nullif($14, ''), nullif($15, ''),
+				$16, nullif($17, ''), nullif($18, ''))`,
+			id, p.TenantID, sp.Name, nonNilMap(sp.Labels), stored, refs, idemArg, rp.ID, prompt, p.KeyID, p.Email, requested, size, p.UserID, p.ServiceAccountID,
+			registry, registryTenant, registrySA)
 		if err != nil {
 			return err
 		}
@@ -839,6 +866,9 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 			r, err := runByIdempotencyKey(ctx, tx, idem)
 			winner = r
 			if err != nil {
+				return err
+			}
+			if err := checkRegistryReplay(r, registry); err != nil {
 				return err
 			}
 			return checkReplay(r, raw)
@@ -924,6 +954,13 @@ func checkRunQuota(ctx context.Context, tx pgx.Tx, tenantID string) error {
 		return errf(http.StatusTooManyRequests, "quota_exceeded", "quota: tenant stores %d bytes (limit %d); terminate Runs or wait for retention", stored, *maxBytes)
 	}
 	return nil
+}
+
+func nonNilList(l []string) []string {
+	if l == nil {
+		return []string{}
+	}
+	return l
 }
 
 func nonNilMap(m map[string]string) map[string]string {

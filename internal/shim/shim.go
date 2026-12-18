@@ -99,6 +99,8 @@ type Shim struct {
 	// (cgroup.go): tenant processes start in it. nil: they start beside
 	// the shim.
 	workCgroup *os.File
+	// oomStop ends the OOM-kill watcher after a last poll (startOOMWatch).
+	oomStop func()
 }
 
 // Main is the shim's entry point. It returns the process exit code.
@@ -143,7 +145,7 @@ func (s *Shim) run() int {
 	}
 	s.out = out
 	// Before the reaper: delegating waits for a probe process of its own.
-	s.delegateAt(cgroupRoot, probeCloneInto)
+	s.setupCgroups(cgroupRoot, probeCloneInto)
 
 	// PID 1 must reap: orphans reparent to us.
 	go s.reap(nil)
@@ -317,7 +319,7 @@ func (s *Shim) fail(reason, msg string) int {
 func (s *Shim) finish(info proto.ExitInfo) int {
 	s.stageCheckpoints()
 	// Close first: it records what was still held.
-	s.out.Close()
+	s.closeOutput()
 	info.LastSeq = s.out.Seq()
 	info.MemoryOOM = s.placementMemoryOOM(cgroupRoot)
 	b, _ := json.Marshal(info)

@@ -563,6 +563,17 @@ bytes over time are the host samples' `disk_free`. A Run the guard stopped
 has a `disk.pressure_stop` event and its placement's stop reason
 `disk-pressure`.
 
+A process killed by the OOM killer at the Run's memory limit while its
+container runs on is a `memory.oom_kill` event on the Run, with the
+placement's epoch: `count` (kills in this placement so far) and
+`limitBytes` (the Run's limit, when known). It stops nothing. It is
+counted on the killed process's cgroup, so a host-wide OOM kill of the
+agent is reported too and a kill inside a nested container is not.
+Delivery is at least once: a runner that crashes after luxd recorded a
+count, before it saved the ack, sends the same (epoch, `count`) once
+more, so dedup on that pair ([out of memory](podman.md#out-of-memory)).
+It may arrive after the Run's exit status.
+
 Stored bytes are what lux keeps in S3 for the tenant (every tenant for
 `''`) at the sample's instant: the sum of `blobs.size` over blobs whose
 `location` is `s3`, by `kind`. A blob still only on its host is not
