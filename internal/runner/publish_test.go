@@ -55,7 +55,12 @@ func storeStaged(t *testing.T, f *finishFixture, a proto.StagedArtifact) *snapsh
 
 func appendEvent(t *testing.T, f *finishFixture, typ string, data any) {
 	t.Helper()
-	path := filepath.Join(f.r.cfg.DataDir, "rt", proto.OutputFile(1))
+	appendRecord(t, filepath.Join(f.r.cfg.DataDir, "rt", proto.OutputFile(1)), typ, data)
+}
+
+// appendRecord appends an event record to the output file at path.
+func appendRecord(t *testing.T, path, typ string, data any) {
+	t.Helper()
 	ev, _ := json.Marshal(map[string]any{"type": typ, "data": data})
 	seq := int64(1)
 	if b, err := os.ReadFile(path); err == nil {

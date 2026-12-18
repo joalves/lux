@@ -435,6 +435,41 @@ workload carried on and exited 0, so it is not used when the shim has
 reported the count. It still decides when there is no count: the shim was
 killed before it wrote its exit file, or predates the count.
 
+The OOM killer can also kill one process, the agent say, and leave the
+container running: the shim is PID 1 and survives it. The shim watches
+for that while the Run runs. Once a second, and once more as it exits,
+it reads `oom_kill` from the same `memory.events.local` files (the
+root's, plus `workload/main`'s when delegated) and, each time the sum has
+grown, writes a `memory.oom_kill` event, which the runner reports as a
+Run event with the placement's epoch, within about two seconds of the
+kill:
+
+| Field | |
+| --- | --- |
+| `count` | kills at the Run's limit in this placement so far (cumulative; what the counters held when the shim started is not counted) |
+| `limitBytes` | the Run's memory limit (its `memory.max`), when known |
+
+The kernel counts `oom_kill` in the cgroup of the process killed, not of
+the limit that was hit: a host-wide OOM kill of the agent is reported
+too, and a kill whose victim is inside a nested container (its own
+cgroup under `workload/`) is not, whichever limit it hit.
+
+It is one event per poll that saw an increase, so two kills within a
+second are one event with `count` up by two. It is not a stop: the Run
+goes on, and so does its workload if it survives. It does not change the
+exit attribution above: a placement that later exits by SIGKILL/137 has
+the `oom` count too, and is `oom` on that, and stops, drains and spot
+reclaims keep their reasons. If the shim cannot read a counter, it says
+so once (`lux.warning`) and reports no kills for the placement.
+
+The runner retries a report luxd did not take until it does (or fences
+the placement off), and keeps the highest count luxd acked in the
+placement's state, so a runner restart, which re-reads the output file,
+does not report it again. Delivery is at least once: a runner that
+crashes after luxd recorded a count and before it saved the ack sends
+that same (epoch, `count`) once more. Consumers dedup on (epoch,
+`count`).
+
 ## Exec, attach, ports
 
 These go through the shim, not `podman exec`, so they run as the

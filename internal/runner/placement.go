@@ -124,6 +124,13 @@ type placement struct {
 	// memoryLimit: the container's memory limit, once this placement
 	// started it (0 when re-adopted).
 	memoryLimit int64
+	// oomKills: the highest memory.oom_kill count seen in the output file
+	// (onOOMKill); starts at what state.json says luxd already has.
+	oomKills int64
+	// oomPending: counts seen and not yet delivered, in order;
+	// oomSending: deliverOOMKills is running.
+	oomPending []oomKill
+	oomSending bool
 	// published: the artifact ids of lux.artifact records seen, toward
 	// maxPublished. Only the one goroutine handling them uses it.
 	published map[string]bool
@@ -1572,6 +1579,8 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			if json.Unmarshal(ev.Data, &a) == nil {
 				pub <- a
 			}
+		case proto.EvMemoryOOMKill:
+			p.onOOMKill(ctx, ev.Data)
 		}
 		if ae != nil {
 			c, cancel := context.WithTimeout(ctx, time.Minute)
@@ -1580,6 +1589,79 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 		}
 		return nil
 	})
+}
+
+// onOOMKill reports the shim's memory.oom_kill record as the placement's
+// Run event, once per count: a runner restart re-reads the output file
+// from its start, and state.json keeps the count luxd has acked.
+func (p *placement) onOOMKill(ctx context.Context, data json.RawMessage) {
+	var d struct {
+		Count      int64  `json:"count"`
+		LimitBytes *int64 `json:"limitBytes"`
+	}
+	if json.Unmarshal(data, &d) != nil || d.Count <= 0 {
+		return
+	}
+	p.mu.Lock()
+	seen := p.oomKills
+	if p.state != nil {
+		seen = max(seen, p.state.OOMKillsReported)
+	}
+	if d.Count <= seen {
+		p.mu.Unlock()
+		return
+	}
+	p.oomKills = d.Count
+	ev := map[string]any{"count": d.Count}
+	limit := p.memoryLimit
+	if d.LimitBytes != nil {
+		limit = *d.LimitBytes
+	}
+	if limit > 0 {
+		ev["limitBytes"] = limit
+	}
+	p.oomPending = append(p.oomPending, oomKill{count: d.Count, data: ev})
+	start := !p.oomSending
+	p.oomSending = true
+	p.mu.Unlock()
+	if start {
+		go p.deliverOOMKills(context.WithoutCancel(ctx))
+	}
+}
+
+// oomKill is a memory.oom_kill count waiting to be delivered.
+type oomKill struct {
+	count int64
+	data  map[string]any
+}
+
+// deliverOOMKills reports the pending counts in order, each retried until
+// luxd acks it (reportRetrying, as disk.exceeded), off the tailer. Only an
+// acked count goes to state.json; a fenced-off placement drops the rest.
+func (p *placement) deliverOOMKills(ctx context.Context) {
+	for {
+		p.mu.Lock()
+		if len(p.oomPending) == 0 {
+			p.oomSending = false
+			p.mu.Unlock()
+			return
+		}
+		k := p.oomPending[0]
+		p.oomPending = p.oomPending[1:]
+		p.mu.Unlock()
+		if err := p.reportRetrying(ctx, proto.RunEvent{Type: proto.EvMemoryOOMKill, Data: k.data}); err != nil {
+			p.mu.Lock()
+			p.oomPending, p.oomSending = nil, false
+			p.mu.Unlock()
+			return
+		}
+		p.mu.Lock()
+		if p.state != nil && k.count > p.state.OOMKillsReported {
+			p.state.OOMKillsReported = k.count
+			_ = p.saveStateLocked()
+		}
+		p.mu.Unlock()
+	}
 }
 
 func (p *placement) outputPath(ctx context.Context, epoch int) (string, error) {

@@ -211,6 +211,26 @@ def test_a_run_over_its_own_memory_is_oom(lux, runners, hosts):
     assert run["placements"][0]["exitReason"] == "oom", run["placements"]
 
 
+def test_an_oom_kill_in_a_running_run_is_an_event(lux, runners, hosts):
+    """A child the Run's memory limit kills while its parent, and the
+    container, run on is a memory.oom_kill event; the Run keeps running."""
+    runners.start(hosts[0])
+    alloc = 'BEGIN{x="a";for(i=0;i<30;i++)x=x x;print length(x)}'
+    run_id = lux.submit(generic(ALPINE_IMAGE, "sh", "-c", f"awk '{alloc}'; echo child=$?; exec sleep 600",
+                                resources={"memory": "256Mi"}))
+    lux.wait_output(run_id, "child=137")
+    ev = wait_until(lambda: lux.events(run_id, "memory.oom_kill"), 10, 0.5, "no memory.oom_kill")
+    assert len(ev) == 1, ev
+    assert ev[0]["epoch"] == 1 and ev[0]["data"]["count"] == 1, ev
+    assert ev[0]["data"]["limitBytes"] == hosts[0].memory_limit(256 << 20), ev
+    time.sleep(3)
+    assert lux.get(run_id)["state"] == "running"
+    assert len(lux.events(run_id, "memory.oom_kill")) == 1
+    lux.run("stop", run_id, "--wait")
+    run = lux.get(run_id)
+    assert run["placements"][0]["exitReason"] != "oom", run["placements"]
+
+
 def test_memory_is_the_hosts_share(lux, runners, hosts):
     """A host offering exactly what Linux sees less the headroom gives a Run
     all it asked; offering twice that, half."""

@@ -766,6 +766,14 @@ type ArtifactPublished struct {
 // disklimit.CeilingFactor times the disk. luxd stops it.
 const EvDiskExceeded = "disk.exceeded"
 
+// EvMemoryOOMKill: the kernel's OOM killer killed a process at the Run's
+// own memory limit while its container ran on (oom_kill in the Run's
+// memory.events.local, root plus workload/main when delegated). Data:
+// count (kills in this placement so far, cumulative), limitBytes (the
+// Run's memory limit, when known). Once per increase; not a stop. The
+// shim writes it to the output file and the runner reports it.
+const EvMemoryOOMKill = "memory.oom_kill"
+
 // EvDiskReleaseFailed: a spot placement's container or volumes could not be
 // removed at its end (data: error). Sent once; the runner keeps retrying,
 // and the end stays unreported, its disk reserved, until removal succeeds.

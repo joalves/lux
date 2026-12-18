@@ -71,6 +71,9 @@ type runState struct {
 	ShimSyncModes bool `json:"shimSyncModes,omitempty"`
 	// LastExitAt, unix ms, for host-local TTL.
 	LastExitAt int64 `json:"lastExitAt,omitempty"`
+	// OOMKillsReported: the highest memory.oom_kill count of this
+	// placement luxd has acked, so a re-read output file reports no more.
+	OOMKillsReported int64 `json:"oomKillsReported,omitempty"`
 }
 
 type volumeRef struct {
