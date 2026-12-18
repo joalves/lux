@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -86,8 +87,14 @@ type placement struct {
 	cancelLive         context.CancelFunc
 	// execMu: held for writing while a live snapshot has the container
 	// paused, for reading by each podman exec into it (which fails on a
-	// paused container), so neither waits on a frozen workload.
+	// paused container) and each write to its shim (sendShim), so none
+	// waits on a frozen workload. frozen: every unpause after one failed,
+	// or a restart found it paused and could not resume it.
 	execMu sync.RWMutex
+	frozen atomic.Bool
+	// shimMu serializes writes to the shim, so that p.mu is never held
+	// while one waits on the workload.
+	shimMu sync.Mutex
 	user   passwd.User // who the workload runs as
 	// groups are the workload's supplementary gids from the image's
 	// /etc/group (imageGroups), recomputed on every placement.
@@ -997,7 +1004,9 @@ func (p *placement) finishWithoutContainer(ctx context.Context, state, msg strin
 func (p *placement) stopPrevious(ctx context.Context) error {
 	name := containerName(p.runID)
 	st, err := p.r.pm.Inspect(ctx, name)
-	if err != nil || !st.Running {
+	// A paused one (a live export's, never resumed) is not running, and
+	// would write once resumed: killed too.
+	if err != nil || !st.Running && st.Status != "paused" {
 		return err
 	}
 	if err := p.r.pm.Kill(ctx, name, "KILL"); err != nil {
@@ -1399,13 +1408,29 @@ func (p *placement) readShim(c net.Conn) {
 	}
 }
 
+// errShimFrozen: the container was left paused (frozen): its shim reads
+// nothing until it is resumed.
+var errShimFrozen = errors.New("the container is paused")
+
+// sendShim writes m to the shim. It waits for a live export under way
+// (the shim is frozen while it runs), and never holds p.mu while it
+// writes: the heartbeat (liveState) and every lookup of the placement go
+// on while the shim is slow to read.
 func (p *placement) sendShim(m proto.ShimMsg) error {
+	p.execMu.RLock()
+	defer p.execMu.RUnlock()
+	if p.frozen.Load() {
+		return errShimFrozen
+	}
+	p.shimMu.Lock()
+	defer p.shimMu.Unlock()
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.shimEnc == nil {
+	enc := p.shimEnc
+	p.mu.Unlock()
+	if enc == nil {
 		return errors.New("shim not connected")
 	}
-	return p.shimEnc.Encode(m)
+	return enc.Encode(m)
 }
 
 func (p *placement) closeShim() {
@@ -1506,6 +1531,9 @@ func (p *placement) sendStop(ctx context.Context, reason string) {
 		grace = p.assign.Spec.Workload.Grace.Duration
 	}
 	short := p.r.evictionGrace(grace)
+	if p.stopFrozen(ctx, reason) {
+		return
+	}
 	if err := p.sendShim(proto.ShimMsg{Type: proto.ShimStop, Reason: reason, GraceSec: short.Seconds()}); err != nil {
 		if ctr := p.container(); ctr != "" {
 			go p.r.pm.Stop(context.WithoutCancel(ctx), ctr, min(grace, short))

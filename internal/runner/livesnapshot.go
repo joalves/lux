@@ -16,6 +16,7 @@ import (
 
 	"github.com/marcioapm/lux/internal/hoststat"
 	"github.com/marcioapm/lux/internal/ids"
+	"github.com/marcioapm/lux/internal/podman"
 	"github.com/marcioapm/lux/internal/proto"
 )
 
@@ -50,6 +51,17 @@ var livePauseMax = 5 * time.Minute
 // livePodmanTimeout bounds each podman pause and unpause (a hung podman).
 const livePodmanTimeout = time.Minute
 
+// liveExportRate is the rate (bytes of the state volumes a second) a live
+// export is assumed to reach. State volumes that would take longer than
+// livePauseMax at it are not exported live: the workload would be paused
+// for the whole bound, then resumed with nothing to show for it. A
+// variable for tests.
+var liveExportRate int64 = 80 << 20
+
+// liveTooLarge is liveSkip's answer for state volumes too large to export
+// within livePauseMax: tried again at the next interval, not soon.
+const liveTooLarge = "the state volumes are too large to export while the workload is paused"
+
 var (
 	// errLiveBusy: the snapshot was not taken now (another live export on
 	// the host, or a command running in the container); taken soon.
@@ -82,7 +94,9 @@ func (p *placement) liveSnapshots(ctx context.Context) {
 	// nothing new to keep. A generic workload's may change any time.
 	dirty := !agent
 	last := time.Now()
-	failures, timeouts := 0, 0
+	failures := 0
+	var timeouts liveTimeouts
+	warnedLarge := false
 	// Jittered, so that Runs placed together do not export in step.
 	timer := time.NewTimer(liveJitter(every))
 	defer timer.Stop()
@@ -104,25 +118,37 @@ func (p *placement) liveSnapshots(ctx context.Context) {
 		case "stopping":
 			return
 		case "unchanged":
+		case liveTooLarge:
+			// At the next interval, not soon: the volumes do not shrink in a
+			// minute. Said once: the Run has only its exit snapshots.
+			if !warnedLarge {
+				warnedLarge = true
+				p.logf("live snapshot skipped", "why", why)
+				p.event(context.WithoutCancel(ctx), proto.EvWarning, map[string]any{"message": fmt.Sprintf(
+					"live snapshots skipped: the state volumes are too large to export within %s, and the workload is paused while they export", livePauseMax)})
+			}
 		case "":
 			// Changes from here on are the next snapshot's.
 			dirty = !agent
 			last = time.Now()
 			err := p.liveSnapshot(ctx)
+			tooSlow := timeouts.note(err)
 			switch {
 			case err == nil:
-				failures, timeouts = 0, 0
+				failures = 0
 			case ctx.Err() != nil:
 				return
 			case errors.Is(err, errLiveUnsupported):
 				p.logf("live snapshots off for this placement", "err", err)
 				return
-			case errors.Is(err, errLiveBusy):
+			case errors.Is(err, errLiveBusy), errors.Is(err, context.Canceled):
+				// Put off, or ended for a stop on its way (cancelLiveExport):
+				// soon, if the placement is still running then.
 				dirty = true
 				next = min(liveRetry, every)
 			case errors.Is(err, errLivePauseTimeout):
 				dirty = true
-				if timeouts++; timeouts >= 2 {
+				if tooSlow {
 					p.logf("live snapshots off for this placement", "err", err)
 					p.event(context.WithoutCancel(ctx), proto.EvWarning, map[string]any{"message": fmt.Sprintf(
 						"live snapshots stopped: exporting the state volumes took longer than %s twice in a row, and the workload is paused while they export", livePauseMax)})
@@ -149,6 +175,26 @@ func (p *placement) liveSnapshots(ctx context.Context) {
 	}
 }
 
+// liveTimeouts counts the live exports in a row that outlasted
+// livePauseMax.
+type liveTimeouts int
+
+// note counts the outcome err of a live snapshot; true at the second
+// export in a row that timed out. Any other export's outcome starts the
+// count again; a snapshot put off (errLiveBusy) exported nothing, and
+// leaves it.
+func (n *liveTimeouts) note(err error) bool {
+	switch {
+	case errors.Is(err, errLivePauseTimeout):
+		*n++
+		return *n >= 2
+	case errors.Is(err, errLiveBusy):
+	default:
+		*n = 0
+	}
+	return false
+}
+
 // liveJitter is d less up to a tenth of it, at random.
 func liveJitter(d time.Duration) time.Duration {
 	return d - rand.N(d/10+1)
@@ -167,6 +213,9 @@ func (p *placement) liveSkip(dirty bool) string {
 	p.mu.Lock()
 	stopping := p.stopWhy != "" || p.stale || p.phase != "running"
 	used := p.lastDisk
+	// What the export reads: the sample less the writable layer, which no
+	// snapshot holds.
+	state := max(0, used-p.lastRw)
 	p.mu.Unlock()
 	switch {
 	case stopping || p.r.evictBy.Load() != nil:
@@ -181,6 +230,8 @@ func (p *placement) liveSkip(dirty bool) string {
 		// Before the first conclusive disk sample: nothing bounds what the
 		// export would write.
 		return "the state volumes' size is not known yet"
+	case float64(state) > float64(liveExportRate)*livePauseMax.Seconds():
+		return liveTooLarge
 	}
 	// The blobs compress what the volumes hold: their used bytes (the
 	// latest sample's) bound what the export writes, which must leave the
@@ -221,24 +272,44 @@ func (p *placement) liveSnapshot(ctx context.Context) (resultErr error) {
 	if !p.r.liveExport.TryLock() {
 		return fmt.Errorf("%w: another Run's live snapshot is being exported", errLiveBusy)
 	}
-	defer p.r.liveExport.Unlock()
 	// Nor while podman execs in the container (a push, a diff, a sync, a
-	// checkpoint): it cannot exec into a paused one. Execs that start now
-	// wait for the export.
+	// checkpoint), or the runner writes to its shim (sendShim): podman
+	// cannot exec into a paused container, and a write to its frozen shim
+	// would block. Those that start now wait for the export.
 	if !p.execMu.TryLock() {
+		p.r.liveExport.Unlock()
 		return fmt.Errorf("%w: a command is running in the container", errLiveBusy)
 	}
-	defer p.execMu.Unlock()
+	// Both locks go as soon as the container is resumed: the blobs' sync,
+	// the record and the report (which luxd may be slow to answer) hold up
+	// neither the Run's commands nor the host's other live snapshots.
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			p.r.liveExporting(nil, nil)
+			p.execMu.Unlock()
+			p.r.liveExport.Unlock()
+		}
+	}
+	defer unlock()
+	// A stop for the Run (cancelLiveExport) or the runner exiting
+	// (endLiveExports) ends the export at once.
+	ctx, cancelExport := context.WithCancel(ctx)
+	defer cancelExport()
+	if !p.r.liveExporting(p, cancelExport) {
+		return fmt.Errorf("%w: the runner is exiting", errLiveBusy)
+	}
 	snapID := ids.New(ids.Snapshot)
 	started := time.Now()
 	obsCtx := context.WithoutCancel(ctx)
-	var paused time.Duration
+	var paused, synced time.Duration
 	p.snapshotObservation(obsCtx, "snapshot.local.started", map[string]any{"snapshot_id": snapID, "live": true})
 	defer func() {
 		outcome, terminal := snapshotOutcome(resultErr, ctx)
 		p.snapshotObservation(obsCtx, "snapshot.local."+terminal, map[string]any{
 			"snapshot_id": snapID, "live": true, "elapsed_ms": time.Since(started).Milliseconds(), "outcome": outcome,
-			"paused_ms": paused.Milliseconds(),
+			"paused_ms": paused.Milliseconds(), "sync_ms": synced.Milliseconds(),
 		})
 	}()
 	p.mu.Lock()
@@ -257,6 +328,7 @@ func (p *placement) liveSnapshot(ctx context.Context) (resultErr error) {
 		m.Volumes, uploads, err = p.exportStateVolumes(obsCtx, exportCtx, snapID, vols, true)
 		return err
 	})
+	unlock()
 	if err != nil {
 		// The export may have finished (the unpause failed): no record
 		// lists its blobs, so nothing else would remove them.
@@ -267,6 +339,18 @@ func (p *placement) liveSnapshot(ctx context.Context) (resultErr error) {
 	}
 	if len(m.Volumes) == 0 {
 		return nil
+	}
+	// To disk only now, with the workload running again: the pause covers
+	// reading the volumes, not the disk's flush. No record lists the blobs
+	// before they are synced.
+	syncStart := time.Now()
+	err = syncFiles(uploads)
+	synced = time.Since(syncStart)
+	if err != nil {
+		for _, up := range uploads {
+			os.Remove(up.Path)
+		}
+		return err
 	}
 	rec := &snapshotRecord{RunID: p.runID, Epoch: p.epoch, Created: time.Now().UnixMilli(), Uploads: uploads, Live: &m, Discard: true}
 	if err := p.r.saveSnapshotRecord(snapID, rec); err != nil {
@@ -297,6 +381,9 @@ func (p *placement) whilePaused(ctx context.Context, ctr string, export func(con
 	defer func() {
 		// After a failed pause too: one that timed out may have frozen it.
 		uerr := p.unpause(bg, ctr)
+		// Left paused, the shim is not written to (sendShim), and a stop
+		// tries again, then kills it (stopFrozen).
+		p.frozen.Store(uerr != nil)
 		if pauseErr != nil {
 			return
 		}
@@ -346,6 +433,86 @@ func (p *placement) unpause(ctx context.Context, ctr string) error {
 		}
 	}
 	return err
+}
+
+// stopFrozen ends a container a live export left paused (every unpause
+// failed), for a stop: unpaused if it can be now, else killed. A frozen
+// shim never reads the stop, and podman stop refuses a paused container,
+// but podman kill does not. Whether it was frozen (the stop is done).
+func (p *placement) stopFrozen(ctx context.Context, why string) bool {
+	if !p.frozen.Load() {
+		return false
+	}
+	ctr := p.container()
+	if err := p.unpause(context.WithoutCancel(ctx), ctr); err == nil {
+		p.frozen.Store(false)
+		p.logf("stop: the container left paused is resumed", "reason", why)
+		return false
+	}
+	p.r.log.Error("stop: the container is still paused; killing it", "run", p.runID, "epoch", p.epoch, "reason", why)
+	go p.r.pm.Kill(context.WithoutCancel(ctx), ctr, "KILL")
+	return true
+}
+
+// resumeAdopted resumes a container found paused on a restart: a live
+// export's pause the runner did not live to undo (a crash, a deploy). A
+// container that cannot be resumed is killed: it would stay frozen, and
+// podman wait never returns for it. Its exit snapshot keeps its state
+// volumes. It returns the container's state after.
+func (p *placement) resumeAdopted(ctx context.Context, ctr string) podman.ContainerState {
+	p.r.log.Warn("re-adopt: the container is paused (a live snapshot's); resuming it", "run", p.runID, "epoch", p.epoch)
+	if err := p.unpause(ctx, ctr); err != nil {
+		p.r.log.Error("re-adopt: the paused container cannot be resumed; killing it", "run", p.runID, "epoch", p.epoch, "err", err)
+		_ = p.r.pm.Kill(context.WithoutCancel(ctx), ctr, "KILL")
+	}
+	cs, _ := p.r.pm.Inspect(ctx, ctr)
+	return cs
+}
+
+// liveExporting records p's live export under way and how to end it (nil:
+// none now). False once the runner is exiting: no export starts then.
+func (r *Runner) liveExporting(p *placement, cancel context.CancelFunc) bool {
+	r.liveMu.Lock()
+	defer r.liveMu.Unlock()
+	if p != nil && r.liveClosed {
+		return false
+	}
+	r.liveOwner, r.liveCancel = p, cancel
+	return true
+}
+
+// cancelLiveExport ends the live export under way of Run runID's
+// placement epoch (0: any), if one is: a stop for it is on its way. Called
+// as the stop arrives, not in the Run's order: the Run's input waits for
+// the export (sendShim), and the stop would wait behind the input.
+func (r *Runner) cancelLiveExport(runID string, epoch int) {
+	r.liveMu.Lock()
+	defer r.liveMu.Unlock()
+	if p := r.liveOwner; p != nil && p.runID == runID && (epoch == 0 || p.epoch == epoch) {
+		r.liveCancel()
+	}
+}
+
+// endLiveExports, as the runner exits, ends a live export under way, and
+// waits up to wait for its container to be resumed; none starts after. One
+// left paused anyway (a crash, a hung podman) is resumed when the runner
+// restarts (readopt).
+func (r *Runner) endLiveExports(wait time.Duration) {
+	r.liveMu.Lock()
+	r.liveClosed = true
+	cancel := r.liveCancel
+	r.liveMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	for deadline := time.Now().Add(wait); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if r.liveExport.TryLock() {
+			r.liveExport.Unlock()
+			return
+		}
+	}
+	r.log.Warn("exiting with a live snapshot's container still paused; it is resumed when the runner restarts")
 }
 
 // resendLive reports the placement's live snapshots recorded here but not
@@ -438,7 +605,9 @@ func (p *placement) exportStateVolumes(ctx, exportCtx context.Context, snapID st
 			return m
 		}
 		p.snapshotObservation(ctx, "snapshot.volume.started", obs(nil))
-		size, sum, stats, err := p.r.writeBlobStats(blobID, zstd.SpeedDefault, func(w io.Writer) error { return p.r.pm.VolumeExport(exportCtx, v.Volume, w) })
+		// A live export's blobs are synced after the container is resumed
+		// (liveSnapshot): not while the workload waits.
+		size, sum, stats, err := p.r.writeBlobStatsSync(blobID, zstd.SpeedDefault, !live, func(w io.Writer) error { return p.r.pm.VolumeExport(exportCtx, v.Volume, w) })
 		outcome, terminal := snapshotOutcome(err, exportCtx)
 		p.snapshotObservation(ctx, "snapshot.volume."+terminal, obs(map[string]any{
 			"outcome": outcome, "elapsed_ms": time.Since(volumeStarted).Milliseconds(),

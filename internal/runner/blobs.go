@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -52,6 +53,12 @@ func (r *Runner) writeBlobLevel(blobID string, level zstd.EncoderLevel, produce 
 // stream measures the overlapping producer/read/compress/hash/write pipeline,
 // not compressor CPU time. Finalization and file sync are measured separately.
 func (r *Runner) writeBlobStats(blobID string, level zstd.EncoderLevel, produce func(io.Writer) error) (size int64, sum string, stats blobStats, err error) {
+	return r.writeBlobStatsSync(blobID, level, true, produce)
+}
+
+// writeBlobStatsSync is writeBlobStats, with the file synced to disk only
+// if sync: else the caller syncs it (syncFiles) before any record lists it.
+func (r *Runner) writeBlobStatsSync(blobID string, level zstd.EncoderLevel, sync bool, produce func(io.Writer) error) (size int64, sum string, stats blobStats, err error) {
 	path := r.blobPath(blobID)
 	tmp := path + ".tmp"
 	f, err := os.Create(tmp)
@@ -82,18 +89,40 @@ func (r *Runner) writeBlobStats(blobID string, level zstd.EncoderLevel, produce 
 		os.Remove(tmp)
 		return 0, "", stats, err
 	}
-	start = time.Now()
-	err = f.Sync()
-	stats.sync = time.Since(start)
-	if err != nil {
-		f.Close()
-		return 0, "", stats, err
+	if sync {
+		start = time.Now()
+		err = fsync(f)
+		stats.sync = time.Since(start)
+		if err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return 0, "", stats, err
+		}
 	}
 	f.Close()
 	if err := os.Rename(tmp, path); err != nil {
 		return 0, "", stats, err
 	}
 	return cw.n, hex.EncodeToString(h.Sum(nil)), stats, nil
+}
+
+// fsync syncs a blob's file to disk. A variable for tests.
+var fsync = (*os.File).Sync
+
+// syncFiles syncs each upload's file to disk.
+func syncFiles(uploads []pendingUpload) error {
+	for _, up := range uploads {
+		f, err := os.Open(up.Path)
+		if err != nil {
+			return err
+		}
+		err = fsync(f)
+		f.Close()
+		if err != nil {
+			return fmt.Errorf("sync %s: %w", up.BlobID, err)
+		}
+	}
+	return nil
 }
 
 type countWriter struct {
@@ -156,9 +185,11 @@ type uploader struct {
 	r  *Runner
 	kc chan struct{}
 	// liveCancel ends the live snapshot upload under way, if any
-	// (preemptLive).
+	// (preemptLive); preempted, set by preemptLive, ends a pass before its
+	// next live upload: the records it started from may be out of date.
 	mu         sync.Mutex
 	liveCancel context.CancelFunc
+	preempted  bool
 }
 
 func newUploader(r *Runner) *uploader { return &uploader{r: r, kc: make(chan struct{}, 1)} }
@@ -179,6 +210,7 @@ func (u *uploader) preemptLive() {
 	if u.liveCancel != nil {
 		u.liveCancel()
 	}
+	u.preempted = true
 	u.mu.Unlock()
 	u.kick()
 }
@@ -202,6 +234,10 @@ func (u *uploader) pass(ctx context.Context) {
 	// something to upload: a Run keeps up to maxPublished records besides
 	// its snapshots', long after their uploads finished.
 	staleEpochs := map[string]int{}
+	// A preemption from here on ends this pass at its next live upload.
+	u.mu.Lock()
+	u.preempted = false
+	u.mu.Unlock()
 	records := u.r.snapshotRecords()
 	for _, snapID := range uploadOrder(records) {
 		rec := records[snapID]
@@ -244,8 +280,19 @@ func (u *uploader) pass(ctx context.Context) {
 			if rec.Live != nil {
 				upCtx, cancel = context.WithCancel(ctx)
 				u.mu.Lock()
-				u.liveCancel = cancel
+				preempted := u.preempted
+				if !preempted {
+					u.liveCancel = cancel
+				}
 				u.mu.Unlock()
+				if preempted {
+					// An exit snapshot reported, or this one deleted, since
+					// the pass read the records: the next pass starts again
+					// from them, with what goes first.
+					cancel()
+					u.r.log.Info("live snapshot upload preempted", "run", rec.RunID, "snapshot_id", snapID, "blob", up.BlobID)
+					return
+				}
 			}
 			err := u.upload(upCtx, up)
 			if rec.Live != nil {
@@ -579,6 +626,9 @@ func (r *Runner) readopt(ctx context.Context) {
 			go func() { defer close(p.done); p.finish(context.WithoutCancel(ctx), st.Exit) }()
 		case "started":
 			cs, _ := r.pm.Inspect(ctx, st.Container)
+			if cs.Exists && cs.Status == "paused" {
+				cs = p.resumeAdopted(ctx, st.Container)
+			}
 			if !cs.Exists {
 				p.phase = "done"
 				close(p.done)

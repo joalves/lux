@@ -219,6 +219,9 @@ func (c *conn) dispatch(ctx context.Context, f proto.Frame) {
 		// idempotent: an unacked message is redelivered on reconnect.
 		// Messages about one Run are handled in order (a stop must not
 		// overtake its assign); different Runs do not wait for each other.
+		if f.Type == proto.MsgStop || f.Type == proto.MsgTerminate {
+			c.r.cancelLiveExport(f.RunID, f.Epoch)
+		}
 		c.r.control.enqueue(f.RunID, func() {
 			if c.r.handleControl(ctx, f) {
 				c.ack(ctx, f.ID)

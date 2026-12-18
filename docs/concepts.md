@@ -167,16 +167,30 @@ placement also takes **live snapshots**:
 - **The workload is paused for the export** (`podman pause`, the cgroup
   freezer), so the snapshot is one point in time: a repository's refs and
   objects, or a database and its write-ahead log, are as they were
-  together. It is resumed as soon as the export ends, however it ends (a
-  failure, a stop, a panic). The pause lasts as long as the export, which
-  grows with the state volumes (`paused_ms` on `snapshot.local.completed`);
-  a server the Run serves does not answer meanwhile. An export still
+  together. It is resumed as soon as the volumes are read, however the
+  export ends (a failure, a stop, a panic); the blobs are flushed to disk
+  after that. The pause lasts as long as the read, which grows with the
+  state volumes: seconds for 1 GiB, about a minute for 5 GiB, a few
+  minutes for 20 GiB on a gp3 volume (`paused_ms` on
+  `snapshot.local.completed`). Meanwhile nothing in the container runs: a
+  server the Run serves does not answer, and **an agent mid-turn may lose
+  its model provider's response stream** if the pause outlasts the
+  provider's idle timeout, and retry or fail that request. An export still
   running after 5 minutes is abandoned and the workload resumed; after two
-  in a row the placement takes no more. If the pause fails, that snapshot
-  is skipped, never exported unpaused.
+  in a row the placement takes no more. State volumes too large to read in
+  5 minutes (at 80 MiB/s) are not exported live at all: the Run is told
+  once (`lux.warning`) and keeps only its exit snapshots. If the pause
+  fails, that snapshot is skipped, never exported unpaused.
+- A container the runner could not resume is never left frozen: a stop
+  resumes it, or kills it if it still cannot (its exit snapshot keeps the
+  volumes). A runner that exits (a deploy) first ends an export under way
+  and resumes its container; one that restarts finds any container still
+  paused (a crash) and resumes it, or kills it.
 - One live export runs at a time on a host, and none while a command runs
   in the container (a push, a diff, a sync): podman cannot exec into a
-  paused container. Such a command waits for an export under way.
+  paused container. Such a command waits for an export under way, and so
+  does input for the agent (a message, an interrupt, the Run's servers);
+  a stop does not wait: it ends the export.
 - The snapshot is reported (`snapshot.live` event) and uploaded, then its
   local files are deleted. Only one is on the host at a time; none is
   taken before the runner has measured the state volumes, while the host

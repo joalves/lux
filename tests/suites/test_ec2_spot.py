@@ -218,9 +218,10 @@ def test_a_spot_host_lost_without_notice_resumes_from_its_live_snapshot(lux, liv
     lux.run("steer", run_id, "read /workspace/word.txt")
     wait_until(lambda: "PINEAPPLE" in lux.logs(run_id, "--since", since), 60, 0.5,
                "the restored workspace does not hold the file written before the host was lost")
-    # Paused for each export, and resumed after it.
+    # Paused for each export, and resumed after it: a successful one was
+    # paused for some time.
     done = [e for e in lux.events(run_id, "snapshot.local.completed") if e["data"].get("live")]
-    assert done and all("paused_ms" in e["data"] for e in done), done
+    assert done and all(e["data"].get("outcome") == "success" and e["data"].get("paused_ms", 0) > 0 for e in done), done
     lux.run("terminate", run_id, "--wait")
 
 

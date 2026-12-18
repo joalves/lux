@@ -14,7 +14,8 @@ of order or be missing, and the runner never waits for their delivery to stop.
   (`success`, `failed`, or `cancelled`). A live snapshot's
   ([live snapshots](concepts.md#live-snapshots)) have `live: true` and
   `paused_ms`, how long the workload was paused for the export (0 when the
-  pause failed and the snapshot was skipped). Completion follows the existing snapshot
+  pause failed and the snapshot was skipped), and `sync_ms`, how long the
+  blobs took to reach the disk once it was resumed. Completion follows the existing snapshot
   semantics: optional output/artifact collection failures need not fail the
   snapshot. A failed or cancelled state-volume export never completes it.
 - `snapshot.volume.started`, then `snapshot.volume.completed` or
@@ -1253,7 +1254,9 @@ newest uploaded **live snapshot**, taken while it ran on the spot host
 `snapshots.live_every` of its work is lost (15 minutes by default; an
 agent's turn end also takes one). The workload is paused while each live
 snapshot exports, for as long as the export takes: it grows with the
-state volumes. An agent whose transcript that snapshot
+state volumes, and an agent mid-turn may lose its model provider's stream
+if it is long. State volumes too large to export in 5 minutes are not
+exported live. An agent whose transcript that snapshot
 does not hold starts a new session told to pick the work up from the
 repositories. Without any uploaded snapshot it starts from empty volumes
 (and its repositories' latest git checkpoints). Live snapshots cost S3

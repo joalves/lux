@@ -65,6 +65,9 @@ func (p *placement) reclaim(ctx context.Context) {
 	if !armed {
 		p.armReclaimKill(ctx, time.UnixMilli(killAt))
 	}
+	if p.stopFrozen(ctx, stopSpotReclaim) {
+		return
+	}
 	if err := p.sendShim(proto.ShimMsg{Type: proto.ShimStop, Reason: stopSpotReclaim, KillAtUnixMs: killAt}); err != nil {
 		if ctr := p.container(); ctr != "" {
 			_ = p.r.pm.Kill(context.WithoutCancel(ctx), ctr, "TERM")

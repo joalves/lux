@@ -37,6 +37,7 @@ case "$1 $2" in
   [ "$3" = "--size" ] && exit 1
   [ -e "$0.ctr" ] || { echo "no such container" >&2; exit 125; }
   if [ -e "$0.dead" ]; then echo '[{"State":{"Status":"exited","Running":false}}]'
+  elif [ -e "$0.paused" ]; then echo '[{"State":{"Status":"paused","Running":false}}]'
   elif [ -e "$0.started" ]; then echo '[{"State":{"Status":"running","Running":true}}]'
   else echo '[{"State":{"Status":"created","Running":false}}]'; fi ;;
 "network create") ;;
@@ -58,6 +59,7 @@ case "$1 $2" in
     while [ -e "$0.holdstart" ]; do sleep 0.02; done
     touch "$0.started" ;;
   wait) while [ ! -e "$0.dead" ]; do sleep 0.02; done; echo 137 ;;
+  unpause) [ -e "$0.failunpause" ] && { echo "unpause failed" >&2; exit 1; }; rm -f "$0.paused" ;;
   *) exit 1 ;;
   esac ;;
 esac

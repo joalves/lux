@@ -563,6 +563,24 @@ func TestSnapshotUnavailableEndsLostWithoutAFallback(t *testing.T) {
 		}
 		wantLost(t, s)
 	})
+	// The lost snapshot is an earlier placement's: a later one ran from it
+	// and took none of its own. Its live snapshots are not the Run's
+	// current placement's.
+	t.Run("a later placement took none", func(t *testing.T) {
+		s, ctx := policyFixture(t, "")
+		reportLive(t, s, "h1", 1, liveR1("snapL1", "sess-live"))
+		uploadLive(t, s, 1, "snapL1")
+		exitR1(t, s)
+		execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state) VALUES ('p2', 't1', 'r1', 'h1', 2, 'lost')`)
+		execSQL(t, s, ctx, `UPDATE snapshots SET available = false WHERE id = 'snapR1'`)
+		execSQL(t, s, ctx, `UPDATE runs SET state = 'resuming', current_epoch = 2, updated_at = now() - interval '1 hour' WHERE id = 'r1'`)
+		for range 2 {
+			if _, _, err := s.scheduleBatch(ctx, cursorPos{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantLost(t, s)
+	})
 	t.Run("too old", func(t *testing.T) {
 		s, ctx := policyFixture(t, "")
 		reportLive(t, s, "h1", 1, liveR1("snapL1", "sess-live"))

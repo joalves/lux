@@ -44,6 +44,7 @@ type directFake struct {
 	streamed  []string // blob ids PUT to luxd
 	bodies    map[string][]byte
 	signed    map[string]map[string]string // part number or "single" → headers presigned for it
+	onPut     func(part string)            // called as S3 receives each PUT, before it answers
 }
 
 func newDirectFake(t *testing.T) *directFake {
@@ -62,6 +63,9 @@ func newDirectFake(t *testing.T) *directFake {
 		}
 		f.attempts[part]++
 		f.at[part] = append(f.at[part], time.Now())
+		if f.onPut != nil {
+			f.onPut(part)
+		}
 		if part == strconv.Itoa(f.failPart) && (f.failTimes == 0 || f.attempts[part] <= f.failTimes) {
 			w.WriteHeader(cmp.Or(f.failCode, http.StatusInternalServerError))
 			return
@@ -289,6 +293,30 @@ func TestUploadDirectPartFailureIsAnError(t *testing.T) {
 				t.Fatalf("/complete %+v, want %+v", fk.completes, want)
 			}
 		})
+	}
+}
+
+// An upload whose context ends halfway (a live upload preempted, the
+// runner exiting) still has luxd abort its upload id: else its parts stay
+// in S3.
+func TestUploadDirectCancelledStillAborts(t *testing.T) {
+	fk := newDirectFake(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fk.onPut = func(part string) {
+		if part == "1" {
+			cancel()
+		}
+	}
+	file, content := blobFile(t, proto.BlobPartSize+10)
+	if err := fk.api().uploadDirect(ctx, "blob1", file, int64(len(content))); err == nil {
+		t.Fatal("a cancelled upload succeeded")
+	}
+	fk.mu.Lock()
+	defer fk.mu.Unlock()
+	want := proto.BlobCompleteRequest{UploadID: "up-1", Abort: true}
+	if len(fk.completes) != 1 || !equalComplete(fk.completes[0], want) {
+		t.Fatalf("/complete %+v, want %+v", fk.completes, want)
 	}
 }
 

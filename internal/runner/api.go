@@ -170,10 +170,17 @@ func (a *api) uploadDirect(ctx context.Context, blobID string, f io.ReaderAt, si
 	return err
 }
 
-// abortUpload has luxd drop the parts of an upload id given up on; best effort.
+// abortUpload has luxd drop the parts of an upload id given up on; best
+// effort. Also when ctx has ended (a live upload preempted, the runner
+// exiting): else the parts stay in S3.
 func (a *api) abortUpload(ctx context.Context, blobID, uploadID string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), abortTimeout)
+	defer cancel()
 	_ = a.blobPost(ctx, blobID, "complete", proto.BlobCompleteRequest{UploadID: uploadID, Abort: true}, &struct{}{})
 }
+
+// abortTimeout bounds abortUpload.
+const abortTimeout = 30 * time.Second
 
 // retryableComplete: luxd did not answer, answered a 5xx (S3 unavailable),
 // or the answer was the mux's own 404 rather than luxd's.
