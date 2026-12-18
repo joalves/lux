@@ -287,6 +287,64 @@ func TestFetchScriptsSubuidAppendIsIdempotent(t *testing.T) {
 	}
 }
 
+// Podman 6 resolves --userns=auto's range through libsubid, which returns
+// nothing for a name that is not a passwd user: with only the /etc/subuid
+// line every nested-container Run failed "no subuid ranges found for user
+// containers" (Fedora CoreOS 45, 2026-12-18). FetchBinariesScript must
+// create the user, and only when it is absent. Its real block runs against
+// stub getent/useradd on PATH.
+func TestFetchScriptCreatesContainersUserOnce(t *testing.T) {
+	const open = "if ! getent passwd containers"
+	_, after, ok := strings.Cut(FetchBinariesScript, open)
+	body, _, closed := strings.Cut(after, "\nfi\n")
+	if !ok || !closed || strings.Count(FetchBinariesScript, "useradd ") != 1 {
+		t.Fatal("FetchBinariesScript: want one useradd, in an \"" + open + "\" ... fi block")
+	}
+	block := open + body + "\nfi"
+
+	dir := t.TempDir()
+	log := filepath.Join(dir, "useradd.log")
+	// getent succeeds for passwd iff $USER_EXISTS, for group iff
+	// $GROUP_EXISTS; useradd logs its argv and exits $USERADD_RC.
+	for name, stub := range map[string]string{
+		"getent":  `case "$1" in passwd) [ -n "$USER_EXISTS" ];; group) [ -n "$GROUP_EXISTS" ];; esac`,
+		"useradd": `echo "$@" >> ` + log + `; exit ${USERADD_RC:-0}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/bash\n"+stub+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// run executes the block with env and returns its output and the
+	// useradd calls it made, one per line.
+	run := func(env ...string) (out, calls string) {
+		t.Helper()
+		cmd := exec.Command("bash", "-c", block)
+		cmd.Env = append(os.Environ(), append(env, "PATH="+dir+":"+os.Getenv("PATH"))...)
+		b, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("running the block: %v\n%s", err, b)
+		}
+		got, _ := os.ReadFile(log)
+		os.Remove(log)
+		return string(b), string(got)
+	}
+
+	if _, c := run(); strings.Count(c, "\n") != 1 || !strings.Contains(c, "--system") || strings.Contains(c, "--gid") || !strings.HasSuffix(c, " containers\n") {
+		t.Errorf("user absent: useradd calls %q, want one --system call for containers without --gid", c)
+	}
+	if _, c := run("USER_EXISTS=1"); c != "" {
+		t.Errorf("user present: useradd calls %q, want none", c)
+	}
+	// Plain useradd refuses "group containers exists", so reuse it.
+	if _, c := run("GROUP_EXISTS=1"); strings.Count(c, "\n") != 1 || !strings.Contains(c, "--gid containers") {
+		t.Errorf("group present: useradd calls %q, want one with --gid containers", c)
+	}
+	// A failed useradd still exits 0 (run checks), but says why.
+	if out, _ := run("USERADD_RC=9"); !strings.Contains(out, "lux: could not create user containers") {
+		t.Errorf("useradd failure: output %q, want a lux: warning", out)
+	}
+}
+
 // A value with a shell metacharacter is quoted, not interpolated raw: a
 // host token or URL is never trusted to be shell-safe as given. Runs the
 // env-export prefix Script produces under bash and prints the token

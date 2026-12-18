@@ -741,6 +741,9 @@ Host requirements:
 - Podman ≥ 5 with netavark, run rootful.
 - A `containers` range in `/etc/subuid` and `/etc/subgid` (for
   `--userns=auto`), for example `containers:2147483647:2147483648`.
+  Podman 6 reads it through libsubid, which also needs `containers` to
+  exist as a user (`useradd --system containers`); the runner unit's
+  fetch script creates both.
 - Podman storage on the native `overlay` driver, not fuse-overlayfs.
   Image builds run in their own user namespace, and under fuse-overlayfs
   their `RUN` steps can't write to the image's root directory.
