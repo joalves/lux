@@ -96,6 +96,7 @@ case "$1 $2" in
 "rmi "*) echo "$2" >> "$0.rmi" ;;
 "pause "*) [ -e "$0.failpause" ] && { echo "pause failed" >&2; exit 1; }; touch "$0.paused" ;;
 "unpause "*) [ -e "$0.failunpause" ] && { echo "unpause failed" >&2; exit 1; }; rm -f "$0.paused" ;;
+"version --format") echo 5.8.7 ;;
 *) exit 1 ;;
 esac
 `

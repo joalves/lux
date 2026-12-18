@@ -114,7 +114,9 @@ func (p *placement) liveSnapshots(ctx context.Context) {
 		case <-timer.C:
 		}
 		next := liveJitter(every)
-		switch why := p.liveSkip(dirty); why {
+		why := p.liveSkip(dirty)
+		liveDecided(why)
+		switch why {
 		case "stopping":
 			return
 		case "unchanged":
@@ -175,6 +177,10 @@ func (p *placement) liveSnapshots(ctx context.Context) {
 	}
 }
 
+// liveDecided is called with each of the loop's liveSkip answers. A
+// variable for tests.
+var liveDecided = func(why string) {}
+
 // liveTimeouts counts the live exports in a row that outlasted
 // livePauseMax.
 type liveTimeouts int
@@ -213,9 +219,9 @@ func (p *placement) liveSkip(dirty bool) string {
 	p.mu.Lock()
 	stopping := p.stopWhy != "" || p.stale || p.phase != "running"
 	used := p.lastDisk
-	// What the export reads: the sample less the writable layer, which no
-	// snapshot holds.
-	state := max(0, used-p.lastRw)
+	// What the export reads: the state volumes alone (not the writable
+	// layer, ephemeral or nested-engine volumes, which no snapshot holds).
+	state := p.lastState
 	p.mu.Unlock()
 	switch {
 	case stopping || p.r.evictBy.Load() != nil:
@@ -482,9 +488,9 @@ func (r *Runner) liveExporting(p *placement, cancel context.CancelFunc) bool {
 }
 
 // cancelLiveExport ends the live export under way of Run runID's
-// placement epoch (0: any), if one is: a stop for it is on its way. Called
-// as the stop arrives, not in the Run's order: the Run's input waits for
-// the export (sendShim), and the stop would wait behind the input.
+// placement epoch (0: any), if one is: a stop or an interrupt for it is on
+// its way. Called as it arrives, not in the Run's order: the Run's input
+// waits for the export (sendShim), and the stop would wait behind it.
 func (r *Runner) cancelLiveExport(runID string, epoch int) {
 	r.liveMu.Lock()
 	defer r.liveMu.Unlock()

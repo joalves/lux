@@ -111,8 +111,11 @@ type placement struct {
 	// over); lastRw: the writable layer's share of it at its latest
 	// successful probe, what a stop frees at once. pressureStop: the guard
 	// asked luxd to stop it.
-	lastDisk     int64
-	lastRw       int64
+	lastDisk int64
+	lastRw   int64
+	// lastState: the state volumes' share of lastDisk, what a live
+	// snapshot exports (0: not known).
+	lastState    int64
 	pressureStop bool
 	// diskProbeFailed: a running sample's disk probe failed, logged once.
 	diskProbeFailed bool
@@ -1430,8 +1433,13 @@ func (p *placement) sendShim(m proto.ShimMsg) error {
 	if enc == nil {
 		return errors.New("shim not connected")
 	}
+	shimWriting(m)
 	return enc.Encode(m)
 }
+
+// shimWriting is called as sendShim starts writing m, with its locks held.
+// A variable for tests.
+var shimWriting = func(proto.ShimMsg) {}
 
 func (p *placement) closeShim() {
 	p.mu.Lock()
@@ -1535,6 +1543,12 @@ func (p *placement) sendStop(ctx context.Context, reason string) {
 		return
 	}
 	if err := p.sendShim(proto.ShimMsg{Type: proto.ShimStop, Reason: reason, GraceSec: short.Seconds()}); err != nil {
+		// Frozen meanwhile: the stop ended a live export whose unpause then
+		// failed, while it waited for that export. podman stop would be
+		// refused for the paused container.
+		if errors.Is(err, errShimFrozen) && p.stopFrozen(ctx, reason) {
+			return
+		}
 		if ctr := p.container(); ctr != "" {
 			go p.r.pm.Stop(context.WithoutCancel(ctx), ctr, min(grace, short))
 		}
@@ -1888,21 +1902,27 @@ func (p *placement) sampleSlow(ctx context.Context) {
 		wg       sync.WaitGroup
 		mu       sync.Mutex
 		disk, rw int64
+		state    int64 // the state volumes' share of disk
+		stateErr bool  // a state volume's probe failed
 		rwOK     bool  // the writable layer's probe answered
 		probeErr error // the first failing probe's error
 		st       podman.Stats
 		statsOK  bool
 	)
-	add := func(n int64, err error) {
+	add := func(kind string, n int64, err error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
 			if probeErr == nil {
 				probeErr = err
 			}
+			stateErr = stateErr || kind == "state"
 			return
 		}
 		disk += n
+		if kind == "state" {
+			state += n
+		}
 	}
 	for _, v := range vols {
 		if v.Kind == "cache" {
@@ -1911,10 +1931,11 @@ func (p *placement) sampleSlow(ctx context.Context) {
 		wg.Go(func() {
 			mp, err := p.r.mountpoint(ctx, v.Volume)
 			if err != nil {
-				add(0, err)
+				add(v.Kind, 0, err)
 				return
 			}
-			add(dirSize(ctx, mp))
+			n, err := dirSize(ctx, mp)
+			add(v.Kind, n, err)
 		})
 	}
 	if ctr != "" {
@@ -1927,7 +1948,7 @@ func (p *placement) sampleSlow(ctx context.Context) {
 			if err == nil {
 				rw, rwOK = n, true
 			}
-			add(n, err)
+			add("", n, err)
 		})
 		wg.Go(func() {
 			var err error
@@ -1947,6 +1968,12 @@ func (p *placement) sampleSlow(ctx context.Context) {
 	defer p.mu.Unlock()
 	if rwOK {
 		p.lastRw = rw
+	}
+	// The state volumes' bytes, for the live snapshots' size bound; 0
+	// (unknown) unless each of their probes answered.
+	p.lastState = 0
+	if !stateErr {
+		p.lastState = state
 	}
 	if !conclusive {
 		// Unknown, not the last value: an earlier sample over the limit must

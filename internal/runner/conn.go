@@ -219,7 +219,11 @@ func (c *conn) dispatch(ctx context.Context, f proto.Frame) {
 		// idempotent: an unacked message is redelivered on reconnect.
 		// Messages about one Run are handled in order (a stop must not
 		// overtake its assign); different Runs do not wait for each other.
-		if f.Type == proto.MsgStop || f.Type == proto.MsgTerminate {
+		// A stop or an interrupt for a Run ends its live export under way
+		// at once: each waits for the export (sendShim), and must not wait
+		// up to livePauseMax.
+		switch f.Type {
+		case proto.MsgStop, proto.MsgTerminate, proto.MsgInterrupt:
 			c.r.cancelLiveExport(f.RunID, f.Epoch)
 		}
 		c.r.control.enqueue(f.RunID, func() {

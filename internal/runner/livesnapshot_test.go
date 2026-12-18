@@ -886,6 +886,14 @@ func TestShimWritesDoNotStallTheHost(t *testing.T) {
 		f := liveFixture(t, time.Hour)
 		f.r.control = newSerialQueues()
 		os.Remove(f.bin + ".fast." + volumeName("run1", "data"))
+		// Each write as it starts, with whether the container is paused.
+		var writes sync.Map
+		defer func(h func(proto.ShimMsg)) { shimWriting = h }(shimWriting)
+		shimWriting = func(m proto.ShimMsg) {
+			_, err := os.Stat(f.bin + ".paused")
+			writes.Store(m.Type, err == nil)
+		}
+		queued := make(chan struct{})
 		runner, shim := net.Pipe()
 		t.Cleanup(func() { runner.Close(); shim.Close() })
 		var got sync.Map
@@ -905,9 +913,19 @@ func TestShimWritesDoNotStallTheHost(t *testing.T) {
 		go func() { errc <- f.p.liveSnapshot(context.Background()) }()
 		waitFor(t, "the export did not start", func() bool { _, err := os.Stat(f.bin + ".exporting"); return err == nil })
 		f.r.conn.dispatch(context.Background(), proto.Frame{Type: proto.MsgInput, RunID: "run1", Epoch: 1, Data: proto.Marshal(large)})
-		time.Sleep(200 * time.Millisecond)
-		if _, ok := got.Load(proto.ShimInput); ok {
-			t.Fatal("an input reached the shim while the container was paused")
+		// The input is handled (it waits on the export) once the Run's queue
+		// reaches a marker queued after it: never written meanwhile.
+		f.r.control.enqueue("marker", func() { close(queued) })
+		<-queued
+		waitFor(t, "the input is not waiting for the export", func() bool {
+			if f.p.execMu.TryRLock() {
+				f.p.execMu.RUnlock()
+				return false
+			}
+			return true
+		})
+		if _, ok := writes.Load(proto.ShimInput); ok {
+			t.Fatal("an input was written to the shim while the container was paused")
 		}
 		heartbeatReturns(t, f)
 		// The stop ends the export at once, though it is queued behind
@@ -931,6 +949,12 @@ func TestShimWritesDoNotStallTheHost(t *testing.T) {
 		if stop.(time.Time).Before(in.(time.Time)) {
 			t.Fatal("the stop overtook the input")
 		}
+		writes.Range(func(k, paused any) bool {
+			if paused.(bool) {
+				t.Errorf("%s written to the shim while the container was paused", k)
+			}
+			return true
+		})
 	})
 	t.Run("a shim slow to read", func(t *testing.T) {
 		f := liveFixture(t, time.Hour)
@@ -939,9 +963,13 @@ func TestShimWritesDoNotStallTheHost(t *testing.T) {
 		f.p.mu.Lock()
 		f.p.shimConn, f.p.shimEnc = runner, json.NewEncoder(runner)
 		f.p.mu.Unlock()
+		writing := make(chan struct{})
+		defer func(h func(proto.ShimMsg)) { shimWriting = h }(shimWriting)
+		var once sync.Once
+		shimWriting = func(proto.ShimMsg) { once.Do(func() { close(writing) }) }
 		sent := make(chan struct{})
 		go func() { defer close(sent); f.p.input(context.Background(), large) }()
-		time.Sleep(100 * time.Millisecond)
+		<-writing // blocked in the write: nobody reads the pipe
 		heartbeatReturns(t, f)
 		stopped := make(chan struct{})
 		go func() { defer close(stopped); f.p.requestStop(context.Background(), "stop") }()
@@ -987,14 +1015,35 @@ func TestStopEndsAContainerLeftPaused(t *testing.T) {
 	})
 	t.Run("resumed for the stop", func(t *testing.T) {
 		f := frozen(t)
+		runner, shim := net.Pipe()
+		t.Cleanup(func() { runner.Close(); shim.Close() })
+		stops := make(chan struct{}, 1)
+		go func() {
+			sc := bufio.NewScanner(shim)
+			for sc.Scan() {
+				var m proto.ShimMsg
+				if json.Unmarshal(sc.Bytes(), &m) == nil && m.Type == proto.ShimStop {
+					stops <- struct{}{}
+				}
+			}
+		}()
+		f.p.mu.Lock()
+		f.p.shimConn, f.p.shimEnc = runner, json.NewEncoder(runner)
+		f.p.mu.Unlock()
 		os.Remove(f.bin + ".failunpause")
 		writeFile(t, f.bin+".inspect.ctr-1", `[{"State": {"Status": "running", "Running": true}}]`)
 		f.p.requestStop(context.Background(), "stop")
 		if f.p.frozen.Load() {
 			t.Fatal("still marked frozen once resumed")
 		}
-		if got := f.podmanCalls("kill"); len(got) != 0 {
-			t.Fatalf("killed a container resumed for its stop: %q", got)
+		// The shim stops it as any other: its grace and its hooks.
+		select {
+		case <-stops:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the resumed container's shim got no stop")
+		}
+		if got := f.podmanCalls("kill", "stop"); len(got) != 0 {
+			t.Fatalf("podman %q for a container resumed for its stop: its shim stops it", got)
 		}
 	})
 }
@@ -1199,29 +1248,44 @@ func TestLiveSnapshotSkippedWhenTooLargeToExportPaused(t *testing.T) {
 	liveExportRate = 1 // bytes a second: 300 bytes within the 5 minutes
 	f := liveFixture(t, time.Hour)
 	f.p.mu.Lock()
-	f.p.lastDisk, f.p.lastRw = 1000, 0
+	f.p.lastDisk, f.p.lastState = 1000, 1000
 	f.p.mu.Unlock()
 	if why := f.p.liveSkip(true); why != liveTooLarge {
 		t.Fatalf("skip %q, want %q", why, liveTooLarge)
 	}
-	// The writable layer is not exported.
+	// Only the state volumes are exported: not the writable layer, nor
+	// ephemeral or nested-engine volumes.
 	f.p.mu.Lock()
-	f.p.lastRw = 900
+	f.p.lastState = 100
 	f.p.mu.Unlock()
 	if why := f.p.liveSkip(true); why != "" {
 		t.Fatalf("skip %q with 100 bytes of state", why)
 	}
 	f.p.mu.Lock()
-	f.p.lastRw = 0
+	f.p.lastState = 1000
 	f.p.assign.LiveSnapshotSec = 1
 	f.p.assign.Spec.Workload.Adapter = "generic"
 	f.p.mu.Unlock()
+	// Three of the loop's decisions, each a skip.
+	decided := make(chan string, 16)
+	defer func(h func(string)) { liveDecided = h }(liveDecided)
+	liveDecided = func(why string) { decided <- why }
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); f.p.liveSnapshots(ctx) }()
-	time.Sleep(2500 * time.Millisecond)
+	for range 3 {
+		select {
+		case why := <-decided:
+			if why != liveTooLarge {
+				t.Fatalf("decided %q, want %q", why, liveTooLarge)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the loop made no decision")
+		}
+	}
 	cancel()
 	<-done
+	waitFor(t, "no warning", func() bool { return f.runEvent(proto.EvWarning) != nil })
 	if got := f.podmanCalls("pause"); len(got) != 0 {
 		t.Fatalf("paused for a live snapshot too large to export: %q", got)
 	}
@@ -1287,5 +1351,205 @@ func TestLiveJitterVaries(t *testing.T) {
 	}
 	if len(seen) < 10 {
 		t.Fatalf("%d distinct waits in 100, want them spread", len(seen))
+	}
+}
+
+// A stop that ends a live export whose unpause then fails, every attempt,
+// still ends the container: the stop waited for the export, found it
+// frozen, and kills it, since podman stop is refused for a paused
+// container.
+func TestStopDuringAnExportWhoseUnpauseFails(t *testing.T) {
+	f := liveFixture(t, time.Hour)
+	os.Remove(f.bin + ".fast." + volumeName("run1", "data"))
+	writeFile(t, f.bin+".failunpause", "")
+	writeFile(t, f.bin+".inspect.ctr-1", `[{"State": {"Status": "paused"}}]`)
+	runner, shim := net.Pipe()
+	t.Cleanup(func() { runner.Close(); shim.Close() })
+	go func() { _, _ = io.Copy(io.Discard, shim) }()
+	f.p.mu.Lock()
+	f.p.shimConn, f.p.shimEnc = runner, json.NewEncoder(runner)
+	f.p.cancelLive = func() {}
+	f.p.mu.Unlock()
+	errc := make(chan error, 1)
+	go func() { errc <- f.p.liveSnapshot(context.Background()) }()
+	waitFor(t, "the export did not start", func() bool { _, err := os.Stat(f.bin + ".exporting"); return err == nil })
+	// As a stop frame does: the export ends at once, then requestStop.
+	f.r.cancelLiveExport("run1", 1)
+	f.p.requestStop(context.Background(), "stop")
+	if err := <-errc; err == nil || !strings.Contains(err.Error(), "unpause") {
+		t.Fatalf("export err %v, want the unpause's", err)
+	}
+	if !f.p.frozen.Load() {
+		t.Fatal("not marked frozen")
+	}
+	waitFor(t, "the frozen container was not killed", func() bool { return len(f.podmanCalls("kill")) > 0 })
+	if got := f.podmanCalls("kill"); !slices.Equal(got, []string{"kill -s KILL ctr-1"}) {
+		t.Fatalf("podman kill %q, want one kill -s KILL", got)
+	}
+	if got := f.podmanCalls("stop"); len(got) != 0 {
+		t.Fatalf("podman stop %q: refused for a paused container", got)
+	}
+}
+
+// The same for a spot reclaim: a container left frozen is resumed and
+// its shim told, as for any reclaim; one that cannot be resumed is killed
+// at once, not at the reclaim's deadline.
+func TestReclaimOfAFrozenContainer(t *testing.T) {
+	t.Run("resumed", func(t *testing.T) {
+		shortReclaim(t, time.Hour)
+		g := newReclaimRig(t, false)
+		p := g.running(t)
+		shim := listenShim(t, filepath.Join(g.rt, "shim.sock"), p.dir)
+		if err := p.dialShim(g.ctx); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, g.bin+".paused", "")
+		p.frozen.Store(true)
+		p.requestStop(g.ctx, stopSpotReclaim)
+		eventually(t, "the resumed container's shim got no stop", func() bool { return len(shim.stops()) == 1 })
+		if p.frozen.Load() {
+			t.Fatal("still marked frozen once resumed")
+		}
+		if s := g.signals(); len(s) != 0 {
+			t.Fatalf("signals %v: the shim stops a resumed container", s)
+		}
+	})
+	t.Run("still paused", func(t *testing.T) {
+		shortReclaim(t, time.Hour)
+		g := newReclaimRig(t, false, "failunpause")
+		p := g.running(t)
+		writeFile(t, g.bin+".paused", "")
+		p.frozen.Store(true)
+		p.requestStop(g.ctx, stopSpotReclaim)
+		eventually(t, "a frozen container was not killed at the reclaim", g.killed)
+		if s := g.signals(); slices.Contains(s, "TERM") {
+			t.Fatalf("signals %v: a TERM is never read by a frozen container", s)
+		}
+	})
+}
+
+// An interrupt ends a live export under way, as a stop does: it waits for
+// the export, and must not wait up to the pause's bound. Only that Run's
+// placement's: another Run's, or another placement's of the Run, goes on.
+func TestStopsAndInterruptsEndOnlyTheirRunsExport(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		frame  proto.Frame
+		cancel bool
+	}{
+		{"interrupt", proto.Frame{Type: proto.MsgInterrupt, RunID: "run1", Epoch: 1}, true},
+		{"stop", proto.Frame{Type: proto.MsgStop, RunID: "run1", Epoch: 1, Data: proto.Marshal(proto.StopRequest{Reason: "stop"})}, true},
+		{"another Run's stop", proto.Frame{Type: proto.MsgStop, RunID: "run2", Epoch: 1, Data: proto.Marshal(proto.StopRequest{Reason: "stop"})}, false},
+		{"another placement's interrupt", proto.Frame{Type: proto.MsgInterrupt, RunID: "run1", Epoch: 2}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := liveFixture(t, time.Hour)
+			f.r.control = newSerialQueues()
+			os.Remove(f.bin + ".fast." + volumeName("run1", "data"))
+			errc := make(chan error, 1)
+			go func() { errc <- f.p.liveSnapshot(context.Background()) }()
+			waitFor(t, "the export did not start", func() bool { _, err := os.Stat(f.bin + ".exporting"); return err == nil })
+			f.r.conn.dispatch(context.Background(), c.frame)
+			if !c.cancel {
+				// Handled once the Run's queue has run it: still exporting.
+				done := make(chan struct{})
+				f.r.control.enqueue(c.frame.RunID, func() { close(done) })
+				<-done
+				select {
+				case err := <-errc:
+					t.Fatalf("the export ended (%v)", err)
+				default:
+				}
+				f.release()
+			}
+			select {
+			case err := <-errc:
+				if c.cancel != errors.Is(err, context.Canceled) {
+					t.Fatalf("err %v, cancelled want %v", err, c.cancel)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("the export never ended")
+			}
+		})
+	}
+}
+
+// Runner.Run, once its connection loop ends (SIGTERM), ends a live export
+// under way and resumes its container before it returns.
+func TestRunEndsLiveExportsOnExit(t *testing.T) {
+	f := liveFixture(t, time.Hour)
+	os.Remove(f.bin + ".fast." + volumeName("run1", "data"))
+	f.r.cfg.ForcePoll = true
+	f.r.cfg.UsageEvery, f.r.cfg.HostTTL = time.Hour, time.Hour
+	f.r.control = newSerialQueues()
+	// luxd, polled: the first poll says Run has reached its connection
+	// loop; each is answered with an error, and Run polls again later.
+	polled := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		once.Do(func() { close(polled) })
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(srv.Close)
+	f.r.api = newAPI(srv.URL, "token", "h1")
+	errc := make(chan error, 1)
+	go func() { errc <- f.p.liveSnapshot(context.Background()) }()
+	waitFor(t, "the export did not start", func() bool { _, err := os.Stat(f.bin + ".exporting"); return err == nil })
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan error, 1)
+	go func() { ran <- f.r.Run(ctx) }()
+	select {
+	case <-polled:
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run never polled luxd")
+	}
+	cancel()
+	select {
+	case err := <-ran:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("Run did not return")
+	}
+	if got := f.podmanCalls("unpause"); len(got) != 1 {
+		t.Fatalf("podman unpause %q when Run returned, want once; podman:\n%s", got, f.podmanLog())
+	}
+	if err := <-errc; !errors.Is(err, context.Canceled) {
+		t.Fatalf("export err %v, want context.Canceled", err)
+	}
+}
+
+// The live snapshots' size bound counts the state volumes alone: not the
+// writable layer, ephemeral or nested-engine volumes (no snapshot holds
+// them), and is unknown while a state volume's probe fails.
+func TestLiveSizeCountsStateVolumesOnly(t *testing.T) {
+	f := liveFixture(t, time.Hour)
+	state, eph := t.TempDir(), t.TempDir()
+	writeFile(t, filepath.Join(state, "a"), strings.Repeat("s", 3000))
+	writeFile(t, filepath.Join(eph, "b"), strings.Repeat("e", 50000))
+	f.r.mounts.Store(volumeName("run1", "data"), state)
+	f.r.mounts.Store("lux-run1--nested", eph)
+	f.p.mu.Lock()
+	f.p.state.EngineVolumes = []volumeRef{{Name: "nested", Volume: "lux-run1--nested", Path: "/var/lib/containers", Kind: "ephemeral"}}
+	f.p.mu.Unlock()
+	f.p.sampleSlow(context.Background())
+	f.p.mu.Lock()
+	got := f.p.lastState
+	f.p.mu.Unlock()
+	if got < 3000 || got >= 50000 {
+		t.Fatalf("state bytes %d, want the state volume's 3000 (not the ephemeral volume's)", got)
+	}
+	// A second state volume's probe fails: the first's bytes alone are
+	// not the state's size.
+	f.p.mu.Lock()
+	f.p.state.Volumes = append(f.p.state.Volumes, volumeRef{Name: "gone", Volume: "lux-run1-gone", Path: "/gone", Kind: "state"})
+	f.p.mu.Unlock()
+	f.p.sampleSlow(context.Background())
+	f.p.mu.Lock()
+	got = f.p.lastState
+	f.p.mu.Unlock()
+	if got != 0 {
+		t.Fatalf("state bytes %d after a failed state probe, want 0 (unknown)", got)
 	}
 }

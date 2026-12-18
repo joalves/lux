@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/marcioapm/lux/internal/proto"
@@ -69,6 +70,11 @@ func (p *placement) reclaim(ctx context.Context) {
 		return
 	}
 	if err := p.sendShim(proto.ShimMsg{Type: proto.ShimStop, Reason: stopSpotReclaim, KillAtUnixMs: killAt}); err != nil {
+		// Frozen meanwhile (the reclaim ended a live export whose unpause
+		// failed): killed now, not at the deadline.
+		if errors.Is(err, errShimFrozen) && p.stopFrozen(ctx, stopSpotReclaim) {
+			return
+		}
 		if ctr := p.container(); ctr != "" {
 			_ = p.r.pm.Kill(context.WithoutCancel(ctx), ctr, "TERM")
 		}
