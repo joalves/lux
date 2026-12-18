@@ -141,6 +141,22 @@ func TestLiveSnapshotPromotionIsFenced(t *testing.T) {
 			snapshotR1(t, s)
 		},
 	}
+	// The exit snapshot's own blob uploads while its placement still reads
+	// as running (a workload that ended by itself, its status report not
+	// yet in): an uploaded live snapshot of that placement does not
+	// replace it.
+	t.Run("the exit snapshot's upload", func(t *testing.T) {
+		s, ctx := policyFixture(t, "")
+		reportLive(t, s, "h1", 1, liveR1("snapL1", "sess-live"))
+		uploadLive(t, s, 1, "snapL1")
+		snapshotR1(t, s)
+		if err := s.blobUploaded(ctx, &runnerBlob{id: "b-r1-vol", tenantID: "t1", runID: "r1", epoch: 1, kind: "volume"}); err != nil {
+			t.Fatal(err)
+		}
+		if snap, session := r1Snapshot(t, s); snap != "snapR1" || session != "sess-1" {
+			t.Fatalf("Run snapshot %q session %q, want snapR1 sess-1", snap, session)
+		}
+	})
 	for name, change := range cases {
 		t.Run(name, func(t *testing.T) {
 			s, ctx := policyFixture(t, "")
@@ -415,7 +431,7 @@ func TestLiveSnapshotSessionNotRestoredOnceLost(t *testing.T) {
 }
 
 // lostExitSnapshot is r1 (resumePolicy policy) after its placement took
-// live snapshot snapL1 (session liveSession), uploaded, then its exit
+// live snapshots snapL0, then snapL1 (session liveSession), uploaded, then its exit
 // snapshot snapR1, lost with its host before its upload finished; with
 // an older epoch's uploaded exit snapshot s0 too, which is never a
 // fallback. The Run waits to resume.
@@ -425,6 +441,10 @@ func lostExitSnapshot(t *testing.T, policy, liveSession string) (*Server, contex
 	execSQL(t, s, ctx, `INSERT INTO placements (id, tenant_id, run_id, host_id, epoch, state) VALUES ('p0', 't1', 'r1', 'h1', 0, 'exited')`)
 	execSQL(t, s, ctx, `INSERT INTO snapshots (id, tenant_id, run_id, placement_id, epoch, manifest, uploaded, created_at)
 		VALUES ('s0', 't1', 'r1', 'p0', 0, '{"volumes": [], "sessionId": "sess-0"}', true, now() - interval '3 days')`)
+	// An older live snapshot of the placement too: the newest is chosen.
+	reportLive(t, s, "h1", 1, liveR1("snapL0", "sess-old"))
+	uploadLive(t, s, 1, "snapL0")
+	execSQL(t, s, ctx, `UPDATE snapshots SET created_at = now() - interval '20 minutes' WHERE id = 'snapL0'`)
 	reportLive(t, s, "h1", 1, liveR1("snapL1", liveSession))
 	uploadLive(t, s, 1, "snapL1")
 	exitR1(t, s)
@@ -505,6 +525,35 @@ func TestSnapshotUnavailableEndsLostWithoutAFallback(t *testing.T) {
 		execSQL(t, s, ctx, `INSERT INTO snapshots (id, tenant_id, run_id, placement_id, epoch, manifest, uploaded, live, created_at)
 			VALUES ('s0', 't1', 'r1', 'p0', 0, '{"volumes": []}', true, true, now() - interval '10 minutes')`)
 		exitR1(t, s)
+		execSQL(t, s, ctx, `UPDATE snapshots SET available = false WHERE id = 'snapR1'`)
+		execSQL(t, s, ctx, `UPDATE runs SET state = 'resuming', updated_at = now() - interval '1 hour' WHERE id = 'r1'`)
+		for range 2 {
+			if _, _, err := s.scheduleBatch(ctx, cursorPos{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantLost(t, s)
+	})
+	t.Run("only an exit snapshot of the same placement", func(t *testing.T) {
+		s, ctx := policyFixture(t, "")
+		execSQL(t, s, ctx, `INSERT INTO snapshots (id, tenant_id, run_id, placement_id, epoch, manifest, uploaded, created_at)
+			VALUES ('s1', 't1', 'r1', 'p1', 1, '{"volumes": []}', true, now() - interval '10 minutes')`)
+		exitR1(t, s)
+		execSQL(t, s, ctx, `UPDATE snapshots SET available = false WHERE id = 'snapR1'`)
+		execSQL(t, s, ctx, `UPDATE runs SET state = 'resuming', updated_at = now() - interval '1 hour' WHERE id = 'r1'`)
+		for range 2 {
+			if _, _, err := s.scheduleBatch(ctx, cursorPos{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantLost(t, s)
+	})
+	t.Run("only one newer than the lost one", func(t *testing.T) {
+		s, ctx := policyFixture(t, "")
+		reportLive(t, s, "h1", 1, liveR1("snapL1", "sess-live"))
+		uploadLive(t, s, 1, "snapL1")
+		exitR1(t, s)
+		execSQL(t, s, ctx, `UPDATE snapshots SET created_at = now() + interval '1 minute' WHERE id = 'snapL1'`)
 		execSQL(t, s, ctx, `UPDATE snapshots SET available = false WHERE id = 'snapR1'`)
 		execSQL(t, s, ctx, `UPDATE runs SET state = 'resuming', updated_at = now() - interval '1 hour' WHERE id = 'r1'`)
 		for range 2 {

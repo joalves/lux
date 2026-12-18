@@ -328,6 +328,10 @@ func TestLiveSnapshotWaitsForTheHostAndTheContainer(t *testing.T) {
 			t.Fatal("a command ran in the paused container")
 		case <-time.After(200 * time.Millisecond):
 		}
+		// Nor does another live export start meanwhile.
+		if err := f.p.liveSnapshot(context.Background()); !errors.Is(err, errLiveBusy) || !strings.Contains(err.Error(), "another Run") {
+			t.Fatalf("a second export: %v, want errLiveBusy for the host", err)
+		}
 		f.release()
 		if err := <-errc; err != nil {
 			t.Fatal(err)
@@ -364,7 +368,9 @@ func TestLiveSnapshotsEndWhenLuxdDoesNotKnowThem(t *testing.T) {
 	f.mu.Lock()
 	f.nack = map[string]string{proto.MsgSnapshotLive: `unknown report type "snapshot.live"`}
 	f.mu.Unlock()
-	err := f.p.liveSnapshot(context.Background())
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err := f.p.liveSnapshot(ctx)
 	if !errors.Is(err, errLiveUnsupported) {
 		t.Fatalf("err %v, want errLiveUnsupported", err)
 	}
