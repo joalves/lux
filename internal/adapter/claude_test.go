@@ -496,3 +496,62 @@ func TestClaudeCompactionSummaryLine(t *testing.T) {
 		})
 	}
 }
+
+// claude 2.1.353 (testdata/claude-2.1.353-interrupt.jsonl, by running):
+// the prompt's lifecycle frames come before system/init, every turn
+// starts with another system/init, and an interrupt during a tool no longer
+// cancels a line queued behind the turn: control_response lists it in
+// still_queued, the turn ends aborted_tools, and the line starts right
+// after as the next turn. lux reads it: the steer is consumed once, in the
+// next turn, never written again, and the Run is idle only after that
+// turn's result.
+func TestClaude2_1_353InterruptKeepsQueuedLine(t *testing.T) {
+	r := strings.NewReplacer("PROMPT-UUID", claudeUUID("prompt"), "STEER-UUID", claudeUUID("steer-1"))
+	lines := testdataLines(t, "claude-2.1.353-interrupt.jsonl")
+	for i := range lines {
+		lines[i] = r.Replace(lines[i])
+	}
+	c, w, sink, _ := claudeStarted(t)
+	at := func(pred func(m map[string]any) bool) int {
+		for i, l := range lines {
+			var m map[string]any
+			_ = json.Unmarshal([]byte(l), &m)
+			if pred(m) {
+				return i
+			}
+		}
+		t.Fatal("capture line not found")
+		return -1
+	}
+	steerQueued := at(func(m map[string]any) bool {
+		return m["state"] == "queued" && m["command_uuid"] == claudeUUID("steer-1")
+	})
+	for _, l := range lines[:steerQueued] {
+		w.send(l)
+	}
+	c.Deliver(proto.Input{RequestID: "steer-1", Text: "Reply with just the word PEAR."})
+	if got := userLine(t, w); got != claudeUUID("steer-1") {
+		t.Fatalf("steer uuid %s", got)
+	}
+	w.send(lines[steerQueued])
+	sink.wait(t, "accepted steer-1 next_step receipt=true")
+	if err := c.Interrupt(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case m := <-w.sent:
+		if str(m, "type") != "control_request" {
+			t.Fatalf("sent %v, want the interrupt", m)
+		}
+	case <-waitTimeout():
+		t.Fatal("no interrupt written")
+	}
+	for _, l := range lines[steerQueued+1:] {
+		w.send(l)
+	}
+	checkLines(t, w, sink, "busy", "accepted prompt next_step receipt=true", "consumed prompt",
+		"busy", "accepted steer-1 next_step receipt=true", "turn_end", "consumed steer-1", "turn_end", "idle")
+	if rest := w.rest(); len(rest) != 0 {
+		t.Fatalf("written after the capture: %v (a resend?)", rest)
+	}
+}

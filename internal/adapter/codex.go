@@ -361,9 +361,32 @@ func (c *Codex) flushEarly() {
 }
 
 // handleRequest answers server requests (approvals): unattended, so
-// approve; the sandbox is the container.
+// approve; the sandbox is the container. Each kind takes its own answer
+// (codex app-server generate-json-schema, 0.155.1 and 0.179.0): the v2
+// item/*/requestApproval decisions are "accept"/"decline"/…, and Codex
+// takes "approved" there as a rejection; only the legacy
+// execCommandApproval and applyPatchApproval take "approved". A request
+// lux cannot answer unattended (user input, MCP elicitation, …) gets an
+// error rather than an answer of the wrong shape.
 func (c *Codex) handleRequest(m rpcMsg) {
-	_ = c.rpc.reply(m.ID, map[string]string{"decision": "approved"})
+	switch m.Method {
+	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+		_ = c.rpc.reply(m.ID, map[string]string{"decision": "accept"})
+	case "execCommandApproval", "applyPatchApproval":
+		_ = c.rpc.reply(m.ID, map[string]string{"decision": "approved"})
+	case "item/permissions/requestApproval":
+		// Grant what was asked, for this turn.
+		var p struct {
+			Permissions json.RawMessage `json:"permissions"`
+		}
+		_ = json.Unmarshal(m.Params, &p)
+		if len(p.Permissions) == 0 || string(p.Permissions) == "null" {
+			p.Permissions = json.RawMessage(`{}`)
+		}
+		_ = c.rpc.reply(m.ID, map[string]any{"permissions": p.Permissions, "scope": "turn"})
+	default:
+		_ = c.rpc.replyError(m.ID, -32601, "lux runs unattended and cannot answer "+m.Method)
+	}
 	c.sink.Event("codex.request."+m.Method, json.RawMessage(m.Params))
 }
 

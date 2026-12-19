@@ -127,6 +127,10 @@ type agent struct {
 	carry             []prompt
 	// dropped reports the steers a cancelled turn never read.
 	dropped func([]prompt)
+	// keepUnread: a cancelled turn's unread steers stay queued and start
+	// the next turn (Claude Code 2.1.353 lists them in the interrupt's
+	// still_queued) instead of being dropped.
+	keepUnread bool
 	// mcp: the MCP servers the client gave, by name. tool reports a tool
 	// call in the protocol's own events: started (result and err empty),
 	// then done.
@@ -323,9 +327,14 @@ func (a *agent) runTurn(first prompt, c chan struct{}) (cancelled bool) {
 		cancelled = a.runSteers(c)
 	}
 	// Steers accepted into a cancelled turn are dropped unread, as Codex
-	// and OpenCode drop them (Claude Code reports them cancelled).
+	// and OpenCode drop them (Claude Code before 2.1.353 reports them
+	// cancelled: LUX_FAKE_CLAUDE_CANCEL_QUEUED), or kept for the next turn
+	// (keepUnread).
 	a.mu.Lock()
 	dropped := a.steer
+	if a.keepUnread {
+		a.carry, dropped = append(a.carry, dropped...), nil
+	}
 	a.steer, a.cancel = nil, nil
 	a.mu.Unlock()
 	if a.dropped != nil {
@@ -745,31 +754,49 @@ func acp() {
 // tool call after it), it runs as the next turn, as Claude Code does. A
 // line with a "uuid" gets msg_lifecycle_v1 command_lifecycle frames:
 // queued, started when read, completed (or cancelled with its turn).
-// A control_request interrupt cancels the running turn.
+// A control_request interrupt cancels the running turn; the lines queued
+// behind it are not cancelled but listed in the response's still_queued
+// and run next, and the cancelled turn's result says aborted_tools (claude
+// 2.1.353). Each turn starts with a system/init, the prompt's
+// command_lifecycle queued and started before it.
+// LUX_FAKE_CLAUDE_CANCEL_QUEUED=1 speaks the interrupt of Claude Code
+// before 2.1.353 instead: the lines queued behind the turn are cancelled
+// with it (command_lifecycle cancelled, after the turn's result) and
+// still_queued is empty, so lux resends them.
 // SIGINT ends the turn cleanly and exits 0, as the real CLI does in -p
 // mode. When stdin closes, queued turns
 // finish before it exits, as the real CLI does in -p mode.
 func streamJSON() {
 	a := newAgent()
 	a.finalStepEndsTurn = true
+	cancelQueued := os.Getenv("LUX_FAKE_CLAUDE_CANCEL_QUEUED") == "1"
+	a.keepUnread = !cancelQueued
 	lifecycle := func(p prompt, state string) {
 		if p.id != "" {
 			a.send(map[string]any{"type": "command_lifecycle", "command_uuid": p.id, "state": state,
 				"uuid": fmt.Sprintf("lc-%d", time.Now().UnixNano()), "session_id": a.session})
 		}
 	}
-	var started []prompt // read in the running turn
-	a.dropped = func(ps []prompt) {
-		go func() {
-			time.Sleep(20 * time.Millisecond) // after the result
-			for _, p := range ps {
-				lifecycle(p, "cancelled")
-			}
-		}()
+	if cancelQueued {
+		a.dropped = func(ps []prompt) {
+			go func() {
+				time.Sleep(20 * time.Millisecond) // after the result
+				for _, p := range ps {
+					lifecycle(p, "cancelled")
+				}
+			}()
+		}
 	}
+	var started []prompt // read in the running turn
+	var initLine func()
 	a.read = func(p prompt) {
 		started = append(started, p)
 		lifecycle(p, "started")
+		// Each turn's system/init comes after its prompt's queued and
+		// started frames, the first turn's too (claude 2.1.353).
+		if len(started) == 1 {
+			initLine()
+		}
 	}
 	a.emit = func(s string) {
 		a.send(map[string]any{"type": "assistant", "session_id": a.session,
@@ -817,8 +844,11 @@ func streamJSON() {
 	} else {
 		a.newSession()
 	}
-	a.send(map[string]any{"type": "system", "subtype": "init", "session_id": a.session, "cwd": a.cwd,
-		"capabilities": []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}})
+	initLine = func() {
+		a.send(map[string]any{"type": "system", "subtype": "init", "session_id": a.session, "cwd": a.cwd,
+			"claude_code_version": "2.1.353",
+			"capabilities":        []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}})
+	}
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT)
@@ -849,7 +879,7 @@ func streamJSON() {
 			started = nil
 			reason := "completed"
 			if a.runTurn(p, c) {
-				reason = "aborted_streaming"
+				reason = "aborted_tools"
 			}
 			// Steers the turn read end with it, then its result, then the
 			// prompt that started it (as claude 2.1.280 orders them).
@@ -859,7 +889,11 @@ func streamJSON() {
 			a.mu.Lock()
 			queued := len(turns) + len(a.carry)
 			a.mu.Unlock()
-			a.send(map[string]any{"type": "result", "subtype": "success", "session_id": a.session,
+			subtype := "success"
+			if reason != "completed" {
+				subtype = "error_during_execution"
+			}
+			a.send(map[string]any{"type": "result", "subtype": subtype, "session_id": a.session,
 				"terminal_reason": reason, "queued_turn_count": queued, "num_turns": len(started),
 				// Usage as Claude Code reports it on its result line.
 				"usage": map[string]any{"input_tokens": 3, "output_tokens": 9}, "total_cost_usd": 0.0001})
@@ -889,14 +923,23 @@ func streamJSON() {
 				turns <- p
 			}
 		case "control_request":
+			queued := []string{}
 			if m.Request.Subtype == "interrupt" {
+				if !cancelQueued {
+					// The lines queued behind the turn stay queued: listed
+					// here, then run as the next turn (claude 2.1.353).
+					a.mu.Lock()
+					for _, p := range append(slices.Clone(a.carry), a.steer...) {
+						if p.id != "" {
+							queued = append(queued, p.id)
+						}
+					}
+					a.mu.Unlock()
+				}
 				a.cancelTurn()
 			}
-			// interrupt_cancel_queued_v1: the lines queued behind the turn
-			// are cancelled with it (command_lifecycle cancelled, after the
-			// turn's result).
 			a.send(map[string]any{"type": "control_response", "response": map[string]any{
-				"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": []string{}}}})
+				"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": queued}}})
 		}
 	}
 	close(turns)

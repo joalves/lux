@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import time
 
+import pytest
+
 from conftest import harnesses
 from env import wait_until
 
@@ -262,8 +264,14 @@ def test_mid_turn_steering(lux, runners, hosts, harness):
     assert second is not None and "SECOND" in second["output"], calls
     turn_ends = [i for i, r in enumerate(records) if r.get("event", {}).get("type") in TURN_ENDS]
     if harness.caps.steer_joins_turn:
-        # Read at the next step: after the running tool, before the next.
-        assert first["done"] < steer_call["start"] < second["start"], calls
+        # Read at the next step: after the running tool, before the next
+        # (a real agent with steer_read_during_tool may run the steer's tool
+        # while the first still runs, but still before SECOND, which the
+        # prompt makes a separate, later tool call).
+        if harness.real and harness.caps.steer_read_during_tool:
+            assert first["start"] < steer_call["start"] < second["start"], calls
+        else:
+            assert first["done"] < steer_call["start"] < second["start"], calls
         assert len(turn_ends) == 1, turn_ends
     else:
         assert second["done"] < turn_ends[0] < steer_call["start"], (calls, turn_ends)
@@ -298,6 +306,12 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     running = next(c for c in _tool_calls(lux.records(run_id, "--events")) if c["id"] == first["id"])
     _skip_if_backgrounded(running)
     assert running["done"] is None, f"the tool was not running when the interrupt was sent: {running}"
+    if harness.real and harness.caps.steer_read_during_tool and any(
+            r["step"] == "consumed" for r in _input_records(lux, run_id, "carry-1")):
+        # Codex 0.163 on reads a steer while the tool runs (caps
+        # steer_read_during_tool): a read steer is in the conversation and
+        # is never sent again, so there is nothing unread to carry.
+        pytest.skip("skipped: the agent read the steer before the interrupt (steer_read_during_tool)")
     # What POST input {"interrupt": true} with no text does (dude's
     # "Interrupt now").
     lux.run("interrupt", run_id)

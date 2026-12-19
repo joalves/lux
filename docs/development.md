@@ -390,6 +390,54 @@ each real CLI reads a steer's image. For OpenCode, the model's entry in
 is a custom provider's: without it, the model answered that it does not
 support image input.
 
+#### Through an LLM gateway
+
+All three CLIs run against an OpenAI/Anthropic-compatible gateway (here an
+LLM proxy with Anthropic messages at its root and the OpenAI API under
+`/v1`). Verified 2026-12-19 with claude 2.1.353, codex 0.179.0, opencode
+1.19.6 and these models (cheap ones; check what your gateway routes with
+`GET <gateway>/v1/models`):
+
+| Agent | Variables | Model that worked |
+| --- | --- | --- |
+| Claude Code | `LUX_TEST_ANTHROPIC_BASE_URL=https://<gateway>` (the root, not `/v1`), `LUX_TEST_ANTHROPIC_API_KEY`, `LUX_TEST_CLAUDE_MODEL` | `claude-haiku-4-5` |
+| Codex | `LUX_TEST_OPENAI_BASE_URL=https://<gateway>/v1`, `LUX_TEST_OPENAI_API_KEY`, `LUX_TEST_CODEX_MODEL` | `gpt-5.6-luna`. Codex speaks the Responses API, streamed: the model must be routed for `/v1/responses` with `stream: true`. On the gateway used, `gpt-5.4-mini`, `gpt-5-mini`, `gpt-4.1-mini` and `gpt-5.4-nano` had no provider for it, and a turn ended `failed` after retries. Codex first tries a websocket to the gateway; a 405 there is logged as `Reconnecting… n/5` and it falls back to HTTPS by itself |
+| OpenCode | `LUX_TEST_OPENCODE_CONFIG` with a custom provider (below), `LUX_TEST_OPENCODE_AUTH='{"llmproxy":{"type":"api","key":"<key>"}}'`, `LUX_TEST_OPENCODE_MODEL=llmproxy/claude-haiku-4-5` | `claude-haiku-4-5` |
+
+An OpenCode config for a gateway. OpenCode takes a custom provider's key
+from `auth.json` under the provider's id (verified on 1.19.6), so the key
+stays out of the config and the harness checks it never reaches the output:
+
+```json
+{"provider": {"llmproxy": {"npm": "@ai-sdk/anthropic", "name": "llmproxy",
+   "options": {"baseURL": "https://<gateway>/v1"},
+   "models": {"claude-haiku-4-5": {"name": "claude-haiku-4-5", "tool_call": true, "attachment": true,
+     "modalities": {"input": ["text", "image"], "output": ["text"]},
+     "limit": {"context": 200000, "output": 8192}}}}},
+ "permission": {"edit": "allow", "bash": "allow", "webfetch": "allow"}}
+```
+
+Then, on a privileged host with the native CLIs installed:
+
+```bash
+cd tests && uv run python run_tests.py suites/test_agents.py suites/test_input_images.py suites/test_steering.py -m agents
+```
+
+`build.py` copies each CLI's native binary into the agent image: Claude
+Code's is in the `@anthropic-ai/claude-code-linux-<arch>` npm package (its
+sha256 is in the release manifest at
+`storage.googleapis.com/claude-code-dist-…/claude-code-releases/<version>/manifest.json`);
+`npm i -g @anthropic-ai/claude-code` copies it over `bin/claude.exe` in its
+install script, and where install scripts are skipped (npm 12's default)
+`claude.exe` stays a shell placeholder, which `build.py` reports as no
+native binary. Codex's is in `@openai/codex@<version>-linux-<arch>`
+(`vendor/<triple>/` with `bin/codex`, `bin/codex-code-mode-host`,
+`codex-resources/bwrap`, `codex-path`; the whole directory goes in), and
+OpenCode's in `opencode-linux-<arch>` (`bin/opencode`).
+
+What was re-verified, version by version, is in
+[agent-protocols.md](agent-protocols.md).
+
 ### Guards are mutation-checked
 
 When you add a guard (fencing, RLS, redaction), break it on purpose and
