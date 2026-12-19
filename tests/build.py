@@ -145,6 +145,11 @@ AGENTS = {
     "codex": (["LUX_TEST_OPENAI_API_KEY"], lambda: _codex_native()),
     "opencode": (["LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL"],
                  lambda: shutil.which("opencode")),
+    # The Antigravity CLI: one self-contained executable (the release
+    # tarball holds nothing else), installed as agy, or as the tarball's
+    # `antigravity` unpacked onto the PATH. It goes in the image as agy.
+    "agy": (["LUX_TEST_AGY_GATEWAY_API_KEY", "LUX_TEST_AGY_GATEWAY_URL", "LUX_TEST_AGY_MODEL"],
+            lambda: shutil.which("agy") or shutil.which("antigravity")),
 }
 
 

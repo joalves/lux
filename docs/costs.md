@@ -83,7 +83,7 @@ The parts this design builds on:
 
 - **Sessions**: `runs.session_id` holds only the **latest** id. Adapters
   report a session (claude-code: `session_id` on its stream messages;
-  acp/opencode: from `session/new` or `session/load`; codex: its thread
+  acp/opencode/agy: from `session/new` or `session/load`; codex: its thread
   id). `applyAdapterEvent` writes it to `runs.session_id` and adds a
   `session` event. `applySnapshotDone` also sets `runs.session_id` from the
   snapshot manifest's `sessionId`, and that path writes **no** `session`

@@ -10,6 +10,7 @@
 //	claude-code  Claude Code's stream-json mode.
 //	codex        Codex's app-server (JSON-RPC over stdio).
 //	opencode     OpenCode over ACP, with its own default command.
+//	agy          the Antigravity CLI over ACP (agy.go).
 package adapter
 
 import (
@@ -149,6 +150,8 @@ func New(name string) (Adapter, error) {
 		return NewClaude(), nil
 	case "codex":
 		return NewCodex(), nil
+	case "agy":
+		return NewAgy(), nil
 	}
 	return nil, fmt.Errorf("unknown adapter %q", name)
 }

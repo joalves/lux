@@ -125,3 +125,18 @@ test("a fold that changes nothing keeps every thread object", () => {
   expect(b.threads[b.root]).toBe(a.threads[a.root]!);
   expect(b.version).toBe(a.version);
 });
+
+// agy speaks ACP (its run_command a tool call with rawInput.CommandLine);
+// its records are acp.*, and fold as plain ACP's.
+test("agy: its acp records fold as ACP's", () => {
+  const events: [string, Record<string, unknown>][] = [
+    ["lux.input", { requestId: "prompt", text: "run it" }],
+    ["acp.agent_thought_chunk", { ...chunk("I will run it", "step-1"), sessionUpdate: "agent_thought_chunk" }],
+    ["acp.tool_call", { toolCallId: "t1", name: "run_command", kind: "execute", title: "echo hi", status: "in_progress", rawInput: { CommandLine: "echo hi" } }],
+    ["acp.tool_call_update", { toolCallId: "t1", status: "completed", rawOutput: { output: "hi", exit_code: 0 } }],
+    ["acp.agent_message_chunk", chunk("Hi", "step-5")], ["acp.turn_end", { stopReason: "end_turn" }],
+  ];
+  const items = sessionFromRecords("agy", events.map(([type, data], i) => record(1, i + 1, type, data))).threads.root!.items;
+  expect(kinds(items)).toEqual(["input", "thought", "tool", "message", "marker:turn"]);
+  expect((items[2] as ToolItem).status).toBe("completed");
+});

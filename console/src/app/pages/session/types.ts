@@ -2,7 +2,7 @@
 // conversation. Pure data; projection.ts builds it, one adapter per file.
 import type { OutputRecord } from "../../../api/index.ts";
 
-export type Adapter = "acp" | "opencode" | "claude-code" | "codex" | string;
+export type Adapter = "acp" | "opencode" | "claude-code" | "codex" | "agy" | string;
 
 export type ToolStatus = "pending" | "running" | "completed" | "error";
 

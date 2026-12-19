@@ -11,7 +11,7 @@ internal/
   runner/       lux-runner: placements, snapshots, uploads, re-adoption
   podman/       Podman through its CLI
   shim/         lux-shim: PID 1, output file, redaction
-  adapter/      generic, acp, claude-code, codex
+  adapter/      generic, acp, claude-code, codex, opencode, agy
   proto/        luxd ↔ runner and runner ↔ shim messages
   spec/         the RunSpec: parsing, validation, defaults
   cli/, client/ the CLI and its API client
@@ -313,8 +313,10 @@ stream-json (`-p --input-format stream-json …`), and Codex's app-server
 (`app-server`), with the steering behaviour each real agent has: a prompt
 sent during a turn is read after the script line running when it came
 (the next step), with Claude Code's `command_lifecycle` frames, Codex's
-`userMessage` items, and OpenCode's event bus and `prompt_async` (`lux-fake
-acp --port <p>`). It follows a script from the prompt (`write f text`,
+`userMessage` items, OpenCode's event bus and `prompt_async` (`lux-fake
+acp --port <p>`), and agy's ACP (`lux-fake acp --agy`: a superseded
+prompt answered at once, `messageId` step ids, `run_command` tool calls,
+MCP servers from plugin files). It follows a script from the prompt (`write f text`,
 `sleep 5`, `history`, …; see `cmd/lux-fake/main.go`), keeps a transcript on
 a state volume, and resumes from it. Its ACP replies stream in chunks
 without line breaks, as real agents' do. `sh <command>` runs a command as
@@ -373,6 +375,7 @@ makes the harness build the agents' images):
 | Claude Code | `LUX_TEST_ANTHROPIC_API_KEY`, optional `LUX_TEST_ANTHROPIC_BASE_URL`, `LUX_TEST_CLAUDE_MODEL` (default `haiku`) |
 | Codex | `LUX_TEST_OPENAI_API_KEY`, optional `LUX_TEST_OPENAI_BASE_URL`, `LUX_TEST_CODEX_MODEL` |
 | OpenCode | `LUX_TEST_OPENCODE_AUTH` (an `auth.json`), `LUX_TEST_OPENCODE_CONFIG` (an `opencode.json`), `LUX_TEST_OPENCODE_MODEL` (`provider/model`) |
+| agy | `LUX_TEST_AGY_GATEWAY_URL` (an LLM gateway's root, e.g. `https://llmproxy.example.com`), `LUX_TEST_AGY_GATEWAY_API_KEY` (its key), `LUX_TEST_AGY_MODEL` (a model the gateway serves, e.g. `claude-haiku-4-5`); gateway auth with the `genai` wire protocol, never a Google sign-in |
 
 ```bash
 LUX_TEST_ANTHROPIC_API_KEY=sk-… uv run python run_tests.py suites/test_agents.py -m agents
@@ -389,6 +392,13 @@ each real CLI reads a steer's image. For OpenCode, the model's entry in
 `"modalities": {"input": ["text", "image"], "output": ["text"]}`) when it
 is a custom provider's: without it, the model answered that it does not
 support image input.
+
+agy is the Antigravity CLI's single executable: put it on the PATH as `agy`
+(or leave it named `antigravity`, as in its release tarball). Get it
+without its installer, which edits shell rc files: the updater manifest
+(`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json`,
+or `linux_amd64.json`) gives the tarball's `url` and `sha512`; check the
+sha512 and unpack the tarball's one file.
 
 #### Through an LLM gateway
 

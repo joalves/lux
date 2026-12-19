@@ -13,7 +13,7 @@ image:
   ref: ghcr.io/acme/agent@sha256:…        # exactly one of ref or build
 
 workload:
-  adapter: claude-code          # generic | acp | claude-code | codex | opencode
+  adapter: claude-code          # generic | acp | claude-code | codex | opencode | agy
   command: [claude, --model, sonnet]      # default: the adapter's
   prompt: "Fix the flaky test in tests/api"
   attachments:                  # images with the first prompt (agent adapters)
@@ -455,7 +455,7 @@ lux resume run_x --timeout 4h  # 0s: no timeout
 
 `workload.idleTimeout` parks an agent after it has been idle for this long.
 Unset or `0` disables it. Otherwise it must be between `1m` and `24h`.
-Only `acp`, `claude-code`, `codex` and `opencode` report activity;
+Only `acp`, `claude-code`, `codex`, `opencode` and `agy` report activity;
 `generic` with a non-zero idle timeout is refused, 422 `invalid_spec`.
 
 The Run must be running and idle with no pending input. Pending means:
@@ -1573,6 +1573,7 @@ network:
   | `acp`, `opencode` | `mcpServers` on `session/new` and `session/load`, as ACP `http` servers with their headers. An agent that does not advertise `mcpCapabilities.http` gets none, and the Run gets a `lux.warning` saying so. |
   | `claude-code` | `--mcp-config` with a file on the secrets tmpfs (mode 0400, the workload user's; never on a volume or in a snapshot). The user's own MCP config still applies: no `--strict-mcp-config`. |
   | `codex` | `-c mcp_servers.<name>.url="…"` and `-c mcp_servers.<name>.env_http_headers={"Header"="LUX_MCP_<n>_<m>"}`; the values are in those environment variables of the agent's process (not init's, nor `lux exec`'s). Codex passes its environment on to the shell commands it runs, so those see them too. |
+  | `agy` | an agy plugin, `~/.gemini/config/plugins/lux-mcp/` (`plugin.json`, and `mcp_config.json` with each server's `url` and `headers`), each file a link to the secrets tmpfs (mode 0400, the workload user's). Not in `session/new`: agy would store the header values in its conversation, on the state volume. |
   | `generic` | nothing: the servers are not passed on. |
 - **A custom `workload.resume.command` is run as written:** an adapter adds
   nothing to it, so the MCP flags (claude-code and codex) are not added on

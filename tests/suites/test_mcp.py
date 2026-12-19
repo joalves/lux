@@ -13,19 +13,25 @@ from conftest import CLIError, fake_agent
 from env import wait_until
 
 PROTOCOLS = [pytest.param("acp", id="acp-fake"), pytest.param("claude-code", id="claude-fake"),
-             pytest.param("codex", id="codex-fake")]
+             pytest.param("codex", id="codex-fake"), pytest.param("agy", id="agy-fake")]
+
+# lux-fake's arguments to speak as an adapter's agent, where it needs some.
+FAKE_COMMANDS = {"agy": ["lux-fake", "acp", "--agy"]}
 
 # Where each protocol reports a tool call: (event type, what marks it).
 TOOL_EVENTS = {
     "acp": ("acp.tool_call", "acp.tool_call_update"),
     "claude-code": ("claude.assistant", "claude.user"),
     "codex": ("codex.item/started", "codex.item/completed"),
+    "agy": ("acp.tool_call", "acp.tool_call_update"),
 }
 
 
 def mcp_spec(image: str, mcp_server, prompt: str, adapter: str, **extra) -> dict:
     """A fake agent given the test MCP server, its egress allowed by address."""
     spec = fake_agent(image, prompt, adapter=adapter, **extra)
+    if cmd := FAKE_COMMANDS.get(adapter):
+        spec["workload"]["command"] = list(cmd)
     spec["workload"]["mcpServers"] = [{"name": "tools", "url": mcp_server.url,
                                        "headers": [{"name": "Authorization", "secret": "MCP_TOKEN"}]}]
     spec["secrets"] = spec.get("secrets", []) + [{"name": "MCP_TOKEN", "value": f"Bearer {mcp_server.token}"}]
@@ -65,9 +71,10 @@ def calls_since(mcp_server, n: int) -> list[dict]:
 @pytest.mark.parametrize("adapter", PROTOCOLS)
 def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_server, adapter):
     """The agent reaches the server through the adapter's delivery (ACP
-    session/new, Claude's --mcp-config, Codex's -c overrides), with the
-    header from the secret; the call shows as the protocol's tool events,
-    and the token appears nowhere."""
+    session/new, Claude's --mcp-config, Codex's -c overrides, agy's plugin
+    mcp_config.json), with the header from the secret; the call shows as
+    the protocol's tool events, and the token appears nowhere (for agy, not
+    on its state volume either)."""
     runners.start(hosts[0])
     before = len(mcp_server.calls())
     run_id = lux.submit(mcp_spec(fake_image, mcp_server, "mcp-call tools echo hello", adapter))
@@ -88,6 +95,17 @@ def test_agent_calls_an_mcp_server(env, lux, runners, hosts, fake_image, mcp_ser
     from pathlib import Path
     assert mcp_server.token not in (Path(env.log_dir) / "luxd.log").read_text(errors="replace")
     assert mcp_server.token not in (Path(hosts[0].log_dir) / "runner.log").read_text(errors="replace")
+    if adapter == "agy":
+        # This guards where the shim places agy's MCP plugin file: a link to
+        # the secrets tmpfs (the readlink assertion). The grep below cannot
+        # fail on lux-fake (it never stores session/new's servers);
+        # TestAgyMCPServersGoInAFileNotSessionNew guards that lux sends none
+        # there.
+        home = hosts[0].exec("sh", "-c", f"podman volume inspect --format '{{{{.Mountpoint}}}}' lux-{run_id}-home").strip()
+        assert hosts[0].exec("sh", "-c", f"grep -rlF {mcp_server.token} {home} 2>/dev/null; true").strip() == "", \
+            "the MCP token is on the agent's state volume"
+        link = hosts[0].exec("sh", "-c", f"readlink {home}/.gemini/config/plugins/lux-mcp/mcp_config.json").strip()
+        assert link.startswith("/.lux/secrets/"), link
     lux.run("terminate", run_id)
 
 
@@ -175,6 +193,8 @@ def test_an_mcp_server_backed_by_a_service(lux, runners, hosts, fake_image, mcp_
     in nothing the agent or the workload can see."""
     runners.start(hosts[0])
     spec = fake_agent(fake_image, "mcp-call tools echo hello", adapter=adapter)
+    if cmd := FAKE_COMMANDS.get(adapter):
+        spec["workload"]["command"] = list(cmd)
     spec["workload"]["services"] = [{"name": "tools", "url": f"http://{mcp_server.ip}:8080",
                                      "headers": [{"name": "Authorization", "secret": "MCP_TOKEN"}], "loopback": True}]
     spec["workload"]["mcpServers"] = [{"name": "tools", "service": "tools", "path": "/mcp"}]

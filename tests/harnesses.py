@@ -105,6 +105,13 @@ def _opencode_keys() -> list[str]:
     return [p["key"] for p in auth.values() if isinstance(p, dict) and p.get("key")]
 
 
+def _agy_models() -> str:
+    """AGY_LLM_GATEWAY_MODELS: the test's model first (the session's), and
+    gemini-3.1-flash-lite, which agy needs to summarise long sessions."""
+    models = [_env("LUX_TEST_AGY_MODEL"), "gemini-3.1-flash-lite"]
+    return ",".join(dict.fromkeys(m for m in models if m))
+
+
 def _codex_command() -> list[str]:
     cmd = ["codex", "-c", "approval_policy=never", "-c", "sandbox_mode=danger-full-access"]
     if base := _env("LUX_TEST_OPENAI_BASE_URL"):
@@ -166,6 +173,27 @@ HARNESSES = [
         ],
         credentials=("LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL"),
         secret_values=_opencode_keys,
+    ),
+    Harness(
+        name="agy",
+        adapter="agy",
+        # agy 1.6.1 (docs/agent-protocols.md): a second session/prompt joins
+        # the running turn, read at its next step, also during its final
+        # step; no receipt; stdin closing ends it cleanly; it compacts on
+        # "/compact" but says nothing of it over ACP, so lux reports none.
+        caps=Caps(steer_joins_turn=True),
+        fake_command=["lux-fake", "acp", "--agy"],
+        real_command=lambda: ["agy", "acp"],
+        # Gateway auth, never a Google sign-in: the key is an env secret
+        # (agy sends it as a Bearer token), the rest plain env (_agy_models).
+        real_secrets=lambda: [{"name": "AGY_LLM_GATEWAY_API_KEY", "value": _env("LUX_TEST_AGY_GATEWAY_API_KEY")}],
+        real_env=lambda: {
+            "AGY_LLM_GATEWAY_URL": _env("LUX_TEST_AGY_GATEWAY_URL"),
+            "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
+            "AGY_LLM_GATEWAY_MODELS": _agy_models(),
+        },
+        credentials=("LUX_TEST_AGY_GATEWAY_API_KEY", "LUX_TEST_AGY_GATEWAY_URL", "LUX_TEST_AGY_MODEL"),
+        secret_values=lambda: [_env("LUX_TEST_AGY_GATEWAY_API_KEY")],
     ),
     # Any other ACP agent: its fake variant is the generic ACP path.
     Harness(name="acp", adapter="acp", caps=Caps()),

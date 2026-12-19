@@ -136,7 +136,9 @@ def _tool_calls(records: list[dict]) -> list[dict]:
     Claude Code: a Bash tool_use, then its tool_result. Codex: a
     commandExecution item, started then completed. OpenCode (ACP): an
     execute tool_call, an in_progress update naming the command, then
-    completed or failed with its output."""
+    completed or failed with its output. agy (ACP): its run_command, an
+    execute tool_call naming it (rawInput.CommandLine), then completed or
+    failed."""
     calls: dict[str, dict] = {}
 
     def started(i, cid, command):
@@ -175,7 +177,9 @@ def _tool_calls(records: list[dict]) -> list[dict]:
                 continue
             if cid not in calls and d.get("kind") != "execute":
                 continue
-            started(i, cid, (d.get("rawInput") or {}).get("command"))
+            raw = d.get("rawInput") or {}
+            # agy's run_command names it CommandLine.
+            started(i, cid, raw.get("command") or raw.get("CommandLine"))
             if d.get("status") in ("completed", "failed"):
                 out = (d.get("rawOutput") or {}).get("output")
                 if out is None:
@@ -287,7 +291,7 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     """"Interrupt now": a steer accepted during a long tool, then an
     interrupt with no text. The running turn ends, its tool cut short; the
     steer is not failed but run in the turn after it, consumed exactly
-    once."""
+    once (where the adapter has a receipt; agy has none)."""
     runners.start(hosts[0])
     token = f"{int(time.time() * 1000) % 1000000:06d}"
     steered = f"STEER-{token}"
@@ -328,9 +332,14 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     # The interrupted tool never finished its work.
     assert "FIRST" not in [l.strip() for l in (first["output"] or "").splitlines()], first
     # Read and run in the turn after the interrupted one: after its end,
-    # before the next one's.
-    assert len(turn_ends) >= 2 and turn_ends[0] < consumed[0] < turn_ends[1], (turn_ends, consumed)
+    # before the next one's (reported read there, where lux can tell).
+    assert len(turn_ends) >= 2, turn_ends
+    if harness.caps.steer_receipt:
+        assert consumed and turn_ends[0] < consumed[0] < turn_ends[1], (turn_ends, consumed)
     assert turn_ends[0] < steer_call["start"] < turn_ends[1] and steered in steer_call["output"], (turn_ends, steer_call)
+    # Run once: not by the agent and again by lux's carried copy (agy keeps
+    # the unread steer in its conversation and lux sends it again).
+    assert sum(steered in (c["command"] or "") for c in calls) == 1, calls
     lux.run("terminate", run_id)
 
 

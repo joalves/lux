@@ -20,7 +20,7 @@ from env import wait_until
 from pngword import square_png, word_png
 
 # The shape each adapter gives the agent an image in (lux-fake's name).
-SHAPES = {"claude-code": "claude", "codex": "codex-local", "acp": "acp", "opencode": "opencode-file"}
+SHAPES = {"claude-code": "claude", "codex": "codex-local", "acp": "acp", "opencode": "opencode-file", "agy": "acp"}
 
 
 def _seen(data: bytes, shape: str, typ: str = "image/png") -> str:

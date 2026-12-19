@@ -20,12 +20,13 @@ The adapter runs inside the container, in `lux-shim`. Pick one with
 | `claude-code` | `claude -p --input-format stream-json --output-format stream-json --verbose` | a `user` JSON line, with a `uuid` | `image` blocks (base64 source) | written at once; read at the next step | `control_request` interrupt | **SIGINT** (ends the turn cleanly) | `--resume <session id>` |
 | `codex` | `codex app-server` | `turn/start` | `localImage` items (the files in `$LUX_INPUTS`) | `turn/steer`; read at the next step | `turn/interrupt` | interrupt, close stdin | `thread/resume` |
 | `opencode` | `opencode acp --port <p> --hostname 127.0.0.1` | as `acp` | `file` parts (data URLs) in `prompt_async`; as `acp` over ACP | joined to the running turn; read at the next step | as `acp` | as `acp` | as `acp` |
+| `agy` | `agy acp` (the [Antigravity CLI](#antigravity-cli-agy)) | as `acp` | as `acp` | a second `session/prompt`, joined to the running turn; read at the next step | as `acp` | as `acp` | as `acp` |
 
 The exact messages, verified against the real CLIs, are in
 [agent-protocols.md](agent-protocols.md). Each adapter is tested end to end
 against `lux-fake` speaking its protocol, and against the real CLI (Claude
-Code, Codex and OpenCode) in an opt-in suite: steered, stopped, and resumed
-on another host with its conversation intact.
+Code, Codex, OpenCode and agy) in an opt-in suite: steered, stopped, and
+resumed on another host with its conversation intact.
 
 ## What each agent supports
 
@@ -111,6 +112,7 @@ was accepted as records of their own, each at most once per request id
 | `claude-code` | `next_step` | yes | `command_lifecycle` `queued` | `command_lifecycle` `started` | `refused` (`claude: the message was refused`); `cancelled`/`discarded` while the Run stops (`the Run stopped before the agent read it`); `cancelled`/`discarded` a 4th time on a live Run, after 3 resends (`claude: the message was cancelled 4 times by interrupts`); a failed write |
 | `codex` | `next_step` | from Codex 0.155 | `turn/start` or `turn/steer` result | `item/started` of the `userMessage` whose `clientId` is the request id | a `turn/steer` refusal other than a stale turn; the Run stopping before it was read |
 | `opencode` | `next_step` | yes, with OpenCode's server up | the steer stored (`prompt_async` 204), or a second `session/prompt` written | the first assistant `message.updated` whose `parentID` is the message id of this steer or of a later one lux sent | the Run stopping before it was read; a failed write; stored and not seen read when its loop ended normally (uncertain: never sent again); OpenCode idle for 2 minutes with it unread after sending it again past an interrupt, or never storing it |
+| `agy` | `next_step` | no | its `session/prompt` written | — | a failed write |
 | `acp` | `next_turn` | no | its `session/prompt` written | — | a failed write |
 | `generic` | `next_step` | no | written to stdin | — | a failed write |
 
@@ -125,7 +127,10 @@ the next `turn/start`; OpenCode, they go again through `prompt_async`
 reported `cancelled` or `discarded` after an interrupt is written again
 with a new `uuid`, up to 3 times (Claude Code 2.1.353 no longer cancels a
 line queued behind an interrupted turn: it runs it as the next turn
-itself, and lux sends nothing again). Each is sent again with its images.
+itself, and lux sends nothing again); agy, the steers no model step began
+after (agy has no receipt) go again as `session/prompt`s when the
+cancelled turn ends, the first starting the next turn and the rest joining
+it. Each is sent again with its images.
 A Claude Code line that fails here fails with `the Run stopped before the
 agent read it` while the Run stops (the same reason Codex and OpenCode
 give), with `claude: the message was cancelled 4 times by interrupts` on a
@@ -159,7 +164,7 @@ are one message: the agent gets the images first, then the text, and
 
 Where `$LUX_INPUTS` is: `.lux-inputs` at the root of the state volume that
 holds the adapter's session (`$HOME/.claude`, `$HOME/.codex`,
-`$HOME/.local/share/opencode`); for `acp`, of the one holding the
+`$HOME/.local/share/opencode`, `$HOME/.gemini/antigravity-cli`); for `acp`, of the one holding the
 workload's home, else the first state volume. Never inside a git checkout
 (a volume whose root is in a checkout is passed over for the next state
 volume). A Run
@@ -256,8 +261,92 @@ Per agent:
   a client started over OpenCode's HTTP API alone is not cancelled.
   `lux interrupt` succeeds and sends nothing; an interrupt carrying input
   sends that input as a prompt, and the loop is not cancelled.
+- **agy** (the Antigravity CLI): see [below](#antigravity-cli-agy).
 - **Generic ACP** agents keep a queue: the ACP spec does not say what a
   second prompt during a turn does.
+
+## Antigravity CLI (agy)
+
+The `agy` adapter runs `agy acp`, the Antigravity CLI's ACP server, with
+what agy does differently from a generic ACP agent (verified against agy
+1.6.1; [agent-protocols.md](agent-protocols.md#7-antigravity-cli-agy-acp)):
+
+- **Steering.** Input sent while agy works goes at once as another
+  `session/prompt`. agy joins it to the running turn: its next model step
+  reads it (after the tool call running now, which goes on; or after the
+  text step running now). There is no receipt (`lands: next_step`,
+  `receipt: false`): nothing agy sends says when a model step read it.
+  lux sends agy's prompts one at a time, in the order the inputs came.
+- **One turn end.** agy answers a turn's earlier `session/prompt`s
+  `end_turn` as soon as a newer one joins, and only the newest when the
+  turn really ends, with the turn's stop reason (`cancelled` after an
+  interrupt) and usage. lux reports one `acp.turn_end`, once every prompt
+  of the turn is answered, with the newest prompt's result.
+- **Interrupt.** `session/cancel`: agy ends the turn at once, kills the
+  running tool's process, and keeps running. Steers it had not read stay
+  in its conversation unanswered; lux sends again those that no model step
+  began after (see [above](#input-accepted-and-consumed)). A steer a step
+  began after may have been read, and is not sent again. A model step
+  begins with a message or thought chunk under a step id not seen before,
+  or with a tool call when the step before it has finished its tool call
+  (agy runs the tool, then begins the next step); a step's own tool call
+  is not a new step. Input that comes after the `session/cancel` and before
+  agy has answered it waits for the next turn (behind the interrupt's own
+  text), rather than joining the turn agy is cancelling.
+- **Stop.** As `acp`: cancel, close stdin. agy exits 0 at once, its
+  conversation saved.
+- **Resume.** `session/load` replays the conversation (as `acp.*` events,
+  not stdout). The conversation is in
+  `$HOME/.gemini/antigravity-cli/conversations/<session id>.db`, and
+  loads from another host and another home path. Keep `$HOME` (or at least
+  `$HOME/.gemini/antigravity-cli`) on a state volume; lux refuses a spec
+  without it.
+- **MCP servers** are not sent in `session/new`: agy stores them, header
+  values included, in its conversation (on the state volume). lux writes
+  them instead as the plugin `~/.gemini/config/plugins/lux-mcp`
+  (`plugin.json` and `mcp_config.json`), each file a link to the secrets
+  tmpfs. A user's own `~/.gemini/config/mcp_config.json` still applies.
+- **Permissions.** agy asks for shell commands and MCP tools
+  (`allow`/`deny`); lux allows once, as for any ACP agent. Workspace file
+  edits ask nothing. No other prompt blocks a headless Run.
+- **Not reported:** compactions (agy compacts on `/compact` and when its
+  context is full, but says nothing of it over ACP), and subagents (agy's
+  `invoke_subagent` runs a child conversation that ACP shows only as that
+  tool call).
+- agy runs its own language server inside the `agy acp` process (no shared
+  `agy server` daemon), needs no TTY, and in ACP mode never self-updates.
+
+### Authenticating agy
+
+Use agy's **gateway** mode: an LLM gateway (an OpenAI-, Anthropic- or
+Gemini-compatible proxy) instead of a Google sign-in. Never sign agy in to
+Google in a Run. Give the key as an env secret and the rest as plain env:
+
+```yaml
+image: { ref: ghcr.io/acme/agy-agent@sha256:… }   # agy on the PATH
+workload:
+  adapter: agy                  # command: [agy, acp]
+  prompt: "Fix the flaky test in tests/api"
+  workdir: /workspace
+env:
+  AGY_LLM_GATEWAY_URL: https://llm-gateway.example.com   # the root; agy adds /v1beta/…
+  AGY_LLM_GATEWAY_WIRE_PROTOCOL: genai
+  AGY_LLM_GATEWAY_MODELS: claude-haiku-4-5,gemini-3.1-flash-lite
+secrets:
+  - { name: AGY_LLM_GATEWAY_API_KEY, value: "…" }       # sent as a Bearer token
+volumes:
+  - { name: home, path: /home/agent, kind: state }
+  - { name: workspace, path: /workspace, kind: state }
+```
+
+- `AGY_LLM_GATEWAY_MODELS` is a comma-separated list (at most 32). The
+  first is the session's model. Always list `gemini-3.1-flash-lite`: agy
+  uses it to summarise long sessions.
+- The key is redacted from all output, as every secret value is. agy writes
+  it to no file.
+- Without these variables `agy acp` refuses `session/new` (`Authentication
+  required`) and the Run's first turn fails at once; it never waits for a
+  sign-in.
 
 ## Credentials
 
@@ -271,6 +360,10 @@ Agents authenticate however they normally do, through secrets:
 - **OpenCode:** its `auth.json` (keys) and `opencode.json` (providers and
   model) as file secrets under `~/.local/share/opencode/` and
   `~/.config/opencode/`.
+- **agy:** `AGY_LLM_GATEWAY_API_KEY` as an env secret, with
+  `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_WIRE_PROTOCOL` and
+  `AGY_LLM_GATEWAY_MODELS` in `env` (see
+  [Authenticating agy](#authenticating-agy)).
 
 File secrets live on a tmpfs, so they are never snapshotted, and they are
 supplied again on every resume.
@@ -280,7 +373,8 @@ supplied again on every resume.
 `workload.mcpServers` gives the agent remote MCP servers through its own
 protocol: ACP `mcpServers` on `session/new` and `session/load`, Claude
 Code's `--mcp-config` (a file on the secrets tmpfs), Codex's
-`-c mcp_servers.*` overrides with header values in environment variables.
+`-c mcp_servers.*` overrides with header values in environment variables,
+agy's plugin `mcp_config.json` (a file on the secrets tmpfs).
 Header values come from secrets and are never in the command line. See
 [MCP servers](runspec.md#mcp-servers).
 
@@ -348,7 +442,7 @@ symlink or from a FIFO), and a line over 16 MiB in it is skipped.
 | `claude-code` | `system` `compact_boundary` | the synthetic `user` line right after it | yes | yes |
 | `codex` | `item/completed` of a `contextCompaction` item | the rollout's `compacted` entry; none when Codex compacts remotely (OpenAI's provider) | no | no |
 | `opencode` | bus `session.compacted` for the Run's session | the oldest stored assistant message with `summary: true` newer than the one last reported (`GET /session/{id}/message`); a repeated `session.compacted` gives no second record | yes | no |
-| `acp`, `generic` | — | — | — | — |
+| `acp`, `agy`, `generic` | — | — | — | — |
 
 The agent's own messages are still kept as they came (`claude.system`,
 `codex.item/*`). The details, verified against each CLI, are in
@@ -474,6 +568,7 @@ rejects a spec that gets this wrong, at submission:
 | `claude-code` | `$HOME/.claude` |
 | `codex` | `$HOME/.codex` |
 | `opencode` | `$HOME/.local/share/opencode` |
+| `agy` | `$HOME/.gemini/antigravity-cli` |
 
 Put the agent's home on a state volume, for example
 `{ name: home, path: /home/agent, kind: state }`.
@@ -482,8 +577,8 @@ Put the agent's home on a state volume, for example
 
 Nobody is watching a Run, so permission requests are answered by policy:
 
-- **ACP:** `session/request_permission` is answered with the first
-  `allow_once` option (or else `allow_always`).
+- **ACP** (and `opencode`, `agy`): `session/request_permission` is answered
+  with the first `allow_once` option (or else `allow_always`).
 - **OpenCode subagents:** a child session's request, which OpenCode does
   not forward over ACP, is allowed once over OpenCode's server (see
   [OpenCode subagents](#opencode-subagents)).

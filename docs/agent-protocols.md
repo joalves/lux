@@ -3,7 +3,8 @@
 Verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode 1.19.6 (native
 linux-arm64 binaries, through an LLM gateway: `claude-haiku-4-5`, `gpt-5.6-luna`,
 `claude-haiku-4-5` via a custom `@ai-sdk/anthropic` provider). First verified 2026-09-22
-against `claude` 2.1.280, `codex` 0.155.1, `opencode` 1.18.31; facts that differ between
+against `claude` 2.1.280, `codex` 0.155.1, `opencode` 1.18.31; §7 on
+2026-12-19 against agy 1.6.1 (the Antigravity CLI). Facts that differ between
 those versions and the current ones say so in place, and the older behaviour is kept
 where lux still handles it. Each fact is tagged **(verified by running)** — confirmed by
 driving the real CLI's stdio protocol from a script — or **(from docs/source)** —
@@ -667,8 +668,149 @@ lux fails the input with `the agent does not take images`:
 
 ---
 
+## 7. Antigravity CLI (agy) `acp`
+
+Verified 2026-12-19 against agy 1.6.1 (linux arm64, the tarball's single
+`antigravity` executable), driven over stdio by a Python JSON-RPC client
+and by lux's own `agy` adapter, with an isolated `HOME` and gateway auth
+(`AGY_LLM_GATEWAY_URL` the gateway's root, `AGY_LLM_GATEWAY_API_KEY`,
+`AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`,
+`AGY_LLM_GATEWAY_MODELS=claude-haiku-4-5,gemini-3.1-flash-lite`). Recorded,
+sanitized runs: `internal/adapter/testdata/agy-1.6.1-*.ndjson`.
+
+**Auth, process, state**
+- Gateway mode needs no sign-in and no `authenticate` call: `initialize`,
+  `session/new` and `session/prompt` work on an empty `HOME`. agy still
+  lists `authMethods` (`oauth-personal`, `gemini-api-key`,
+  `agent-platform`) in `initialize`. Without the variables, `session/new`
+  fails at once: `{"code":-32000,"message":"Authentication required"}`.
+  (verified by running)
+- The key is sent to the gateway as a Bearer token and written to no file
+  under `HOME`. The only outbound connection during turns is to the
+  gateway. (verified by running)
+- `agy acp` runs its language server in its own process (the log:
+  `Starting language server process with pid <its pid>`), on a random
+  localhost port; it neither starts nor attaches to a shared `agy server`,
+  and leaves no process behind. `acp` takes no `--no-server` (it prints its
+  usage). No TTY needed; it writes only under `$HOME/.gemini` and `/tmp`.
+  In ACP mode it never ran its self-updater (print mode `-p` did, in the
+  background, on its first run). (verified by running)
+- State: the conversation is `$HOME/.gemini/antigravity-cli/conversations/<session id>.db`
+  (SQLite); `brain/<id>/` has a transcript and tool outputs. After a short
+  session the whole `~/.gemini` was 1.6 MB, 1 MB of it a re-extracted
+  `builtin/`. agy also writes config it recreates (`~/.gemini/config/`,
+  `installation_id`, `jetski_state.pbtxt`). (verified by running)
+
+**Session and turns**
+- `initialize` (`protocolVersion: 1`) → `agentCapabilities`:
+  `loadSession: true`, `promptCapabilities {image, audio, embeddedContext}: true`,
+  `sessionCapabilities {resume, close, load, list, additionalDirectories, fork}`,
+  `mcpCapabilities.http: true`, `_meta.antigravity {tier, systemPrompt.append, autoReview, turnUsage}`;
+  `agentInfo` `Antigravity ACP Server 1.6.1`. (verified by running)
+- `session/new {cwd, mcpServers}` → `{sessionId (a UUID), models
+  {availableModels, currentModelId}, modes, configOptions}`. The session's
+  model is the first of `AGY_LLM_GATEWAY_MODELS`. (verified by running)
+- `session/update`s: `agent_thought_chunk` and `agent_message_chunk`, each
+  with `"messageId":"step-N"` (one id per model step);
+  `tool_call` / `tool_call_update` (ACP fields plus agy's `name` and
+  `args`: a shell command is `name: run_command`, `kind: execute`,
+  `rawInput.CommandLine`, `status` in_progress → pending (asking
+  permission) → in_progress → completed or failed, `rawOutput {output,
+  exit_code}`); `usage_update {used, size}` (after each step with
+  `_meta.antigravity.turnUsage`); `session_info_update {title}`;
+  `available_commands_update`. No `plan` was seen. (verified by running)
+- `session/prompt` result: `{"stopReason":"end_turn","usage":{"inputTokens","outputTokens","cachedReadTokens","cachedWriteTokens","thoughtTokens","totalTokens"}}`;
+  an empty prompt is refused `-32602 Empty prompt`. (verified by running)
+- A shell command that outlasts `WaitMsBeforeAsync` (agy picks it, often
+  5 s) goes on as a background task; the model may say so and end its
+  step, and a later step reads the result, in the same turn. (verified by
+  running)
+
+**Input during a turn**
+- A second `session/prompt` during a turn joins it; agy reads it at its
+  next model step: after the running `run_command` ends (`FIRST BANANA`),
+  or after the text step running when it came (a story that then ended
+  with the word asked for). Two steers: both read (`FIRST BANANA CHERRY`).
+  (verified by running, 5/5)
+- agy answers the turn's newest prompt so far `{"stopReason":"end_turn"}`
+  (with the usage so far, or none) within 5 ms of the next one arriving,
+  and only the newest when the turn ends, with the turn's stop reason and
+  usage. After a `session/cancel` the newest is answered `cancelled`, the
+  others having been answered `end_turn`. (verified by running, 7/7)
+- No receipt: a steer is not echoed during the running turn
+  (`user_message_chunk` comes in a `session/load` replay, and when the next
+  turn starts after a cancel: there agy echoed the last unread steer, then
+  the new prompt, `internal/adapter/testdata/agy-1.6.1-steer-cancel.ndjson`),
+  and the early `end_turn` is sent when agy takes the steer, before a step
+  has read it. No `_meta` or extension method for steering is advertised.
+  (verified by running)
+- Print mode (`agy --input-format stream-json --output-format stream-json -p=`,
+  input lines `{"event":"user","message":{"role":"user","content":"…"}}`)
+  runs a message sent during a turn as the next turn (two `result`
+  events). Its events: `init`, `step_update {step_index, state, step_type:
+  user_input | agent_response | tool, text_delta, tool_info, usage}`,
+  `result`. (verified by running)
+
+**Interrupt and stop**
+- `session/cancel` ends the turn within 5 ms (`cancelled`); agy keeps
+  running and the next prompt works; the running tool's process (agy runs
+  it in a process group of its own) is killed. (verified by running, 3/3)
+- Steers joined to a turn and not read when it is cancelled stay in the
+  conversation as user messages, unanswered; agy runs none of them, and
+  the next turn's first step has them in context (asked "which words did I
+  ask you to remember": `MANGO, LEMON`). (verified by running, 2/2)
+- Closing stdin, SIGTERM and SIGINT, during a tool call: exit 0 within
+  60 ms, no process left, the conversation saved (it loads and recalls
+  what was said). (verified by running, 3/3 each)
+
+**Resume**
+- `session/load {sessionId, cwd, mcpServers}` in a new process replays
+  the conversation before its response (`user_message_chunk`,
+  `agent_thought_chunk`, `agent_message_chunk`, `tool_call` completed),
+  then sends `available_commands_update`, `usage_update`,
+  `session_info_update`; the conversation is intact. `session/resume`
+  (same params) restores it without the replay. (verified by running)
+- With `~/.gemini` copied into another `HOME` path and another `cwd`, and
+  even with only `conversations/<id>.db` copied into an empty `HOME`,
+  `session/load` works and the conversation is intact. (verified by
+  running)
+
+**Permissions, images, MCP**
+- `session/request_permission` (request id a string, `"1"`) for
+  `run_command` and MCP tool calls, with options
+  `[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]`;
+  writing a file in the workspace asks nothing. `--dangerously-skip-permissions`
+  suppresses the requests. The model's `ask_question` tool sends no
+  request: the turn ends with the question as its reply. (verified by
+  running)
+- An ACP `image` block: the model read the word in the PNG, idle and
+  mid-turn. (verified by running)
+- MCP over `session/new` works (agy POSTs `server/discover` first, then
+  `initialize`), but agy stores the servers, **header values included**, in
+  the conversation db. The same server in a plugin,
+  `~/.gemini/config/plugins/<name>/{plugin.json,mcp_config.json}`
+  (`{"mcpServers":{"<name>":{"url":"…","headers":{…}}}}`; `serverUrl` is
+  accepted too), both files links to read-only files elsewhere: the tool
+  is called with the header, and the value is copied nowhere under `HOME`.
+  A dangling link is ignored. `${VAR}` in a header value is not expanded.
+  (verified by running)
+
+**Not on ACP**
+- Compaction: `/compact` as a prompt compacts (the transcript gets a
+  `CHECKPOINT` step, "Resuming from a compaction", and the conversation
+  survives), but the turn ends with no reply text and no update saying so.
+  (verified by running, 1/1)
+- Subagents: `invoke_subagent` runs a child conversation (a second
+  `conversations/*.db`), shown on ACP only as the parent's tool call
+  (`args {Prompt, Role, Model}`), with no result content and no update for
+  the child's session. (verified by running, 1/1)
+
+---
+
 ## Sources
 
+- agy: the probes are kept outside the repository; the recorded runs in
+  `internal/adapter/testdata/agy-1.6.1-*.ndjson` are two of them, sanitized.
 - Claude Code, Codex, OpenCode: live protocol captures driven from Python scripts talking
   raw stdio to `claude -p ... --output-format stream-json`, `codex app-server`, and
   `opencode acp`, under `/tmp/lux-verify/` (scratch, not part of this repo).

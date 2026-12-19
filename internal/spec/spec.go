@@ -113,7 +113,7 @@ type Build struct {
 }
 
 type Workload struct {
-	// generic | acp | claude-code | codex | opencode
+	// generic | acp | claude-code | codex | opencode | agy
 	Adapter string   `json:"adapter" yaml:"adapter"`
 	Command []string `json:"command,omitempty" yaml:"command,omitempty"`
 	Prompt  string   `json:"prompt,omitempty" yaml:"prompt,omitempty"`
@@ -454,6 +454,14 @@ var Adapters = map[string]AdapterInfo{
 		StatePaths:     []string{"$HOME/.local/share/opencode"},
 		Steer:          Steer{Lands: "next_step", Receipt: true},
 	},
+	// Antigravity CLI over ACP: a second session/prompt joins the running
+	// turn (read at its next step), with no receipt. Its conversations are
+	// in ~/.gemini/antigravity-cli (docs/agent-protocols.md).
+	"agy": {
+		DefaultCommand: []string{"agy", "acp"},
+		StatePaths:     []string{"$HOME/.gemini/antigravity-cli"},
+		Steer:          Steer{Lands: "next_step"},
+	},
 }
 
 type AdapterInfo struct {
@@ -672,7 +680,7 @@ func (s *RunSpec) Normalize(d Defaults) error {
 	}
 	if w.IdleTimeout.Duration != 0 {
 		if w.Adapter == "generic" {
-			fail("workload.idleTimeout: requires an agent adapter (acp, claude-code, codex or opencode); generic reports no activity")
+			fail("workload.idleTimeout: requires an agent adapter (acp, claude-code, codex, opencode or agy); generic reports no activity")
 		}
 		if w.IdleTimeout.Duration < time.Minute || w.IdleTimeout.Duration > 24*time.Hour {
 			fail("workload.idleTimeout: must be 0 (disabled) or between 1m and 24h")
