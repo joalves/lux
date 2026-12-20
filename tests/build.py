@@ -139,18 +139,58 @@ def size_images(selected: bool) -> dict[str, str | None]:
 
 
 # The opt-in real-agent suites: the credentials each needs, and where its
-# self-contained executable is.
+# self-contained executable is. opencode is OpenCode 1.x (npm opencode-ai)
+# and opencode2 OpenCode 2.x (npm @opencode/cli), each found on PATH by
+# version or given by path (LUX_TEST_OPENCODE_BIN, LUX_TEST_OPENCODE2_BIN);
+# both use the same LUX_TEST_OPENCODE_* credentials.
+OPENCODE_CREDENTIALS = ["LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL"]
 AGENTS = {
     "claude": (["LUX_TEST_ANTHROPIC_API_KEY"], lambda: shutil.which("claude")),
     "codex": (["LUX_TEST_OPENAI_API_KEY"], lambda: _codex_native()),
-    "opencode": (["LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL"],
-                 lambda: shutil.which("opencode")),
+    "opencode": (OPENCODE_CREDENTIALS, lambda: _opencode_native(1)),
+    "opencode2": (OPENCODE_CREDENTIALS, lambda: _opencode_native(2)),
     # The Antigravity CLI: one self-contained executable (the release
     # tarball holds nothing else), installed as agy, or as the tarball's
     # `antigravity` unpacked onto the PATH. It goes in the image as agy.
     "agy": (["LUX_TEST_AGY_GATEWAY_API_KEY", "LUX_TEST_AGY_GATEWAY_URL", "LUX_TEST_AGY_MODEL"],
             lambda: shutil.which("agy") or shutil.which("antigravity")),
 }
+
+# Where the image puts each agent's executable: opencode2 is the same
+# `opencode` command, in an image of its own.
+AGENT_COMMAND = {"opencode2": "opencode"}
+
+
+def _opencode_major(path: str) -> int:
+    """The major version an opencode executable reports: 1.x prints
+    "1.19.6", 2.x "opencode v2.6.4"; 0 if it says neither."""
+    try:
+        out = subprocess.run([path, "--version"], capture_output=True, text=True, timeout=30,
+                             stdin=subprocess.DEVNULL).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    v = out.removeprefix("opencode ").removeprefix("v")
+    major = v.split(".", 1)[0]
+    return int(major) if major.isdigit() else 0
+
+
+def _opencode_native(major: int) -> str | None:
+    """A native opencode binary of major version 1 or 2 (2 and later): the
+    one LUX_TEST_OPENCODE_BIN / LUX_TEST_OPENCODE2_BIN names, else `opencode`
+    or (2.x) `opencode2` on PATH if it is that version. npm's @opencode/cli
+    links bin/opencode.exe to the native binary once its postinstall ran;
+    the platform package's bin/opencode is the binary itself."""
+    var = "LUX_TEST_OPENCODE2_BIN" if major >= 2 else "LUX_TEST_OPENCODE_BIN"
+    if path := os.environ.get(var):
+        return path
+    names = ["opencode2", "opencode"] if major >= 2 else ["opencode"]
+    for name in names:
+        exe = shutil.which(name)
+        if exe and _is_elf(os.path.realpath(exe)):
+            got = _opencode_major(exe)
+            if (got >= 2) == (major >= 2) and got > 0:
+                return exe
+    return None
 
 
 def _codex_native() -> str | None:
@@ -195,6 +235,7 @@ def build_agent_images(selected: bool) -> dict[str, str | None]:
             # directory goes in, in its layout.
             _build_image(tag, {"codex-vendor": exe.parent.parent}, TESTS_DIR / "images" / "agent" / "Containerfile.codex")
         else:
-            _build_image(tag, {name: exe}, TESTS_DIR / "images" / "agent" / "Containerfile", {"BIN": name})
+            bin_name = AGENT_COMMAND.get(name, name)
+            _build_image(tag, {bin_name: exe}, TESTS_DIR / "images" / "agent" / "Containerfile", {"BIN": bin_name})
         images[name] = tag
     return images

@@ -291,7 +291,7 @@ def test_interrupt_carries_an_unread_steer(lux, runners, hosts, harness):
     """"Interrupt now": a steer accepted during a long tool, then an
     interrupt with no text. The running turn ends, its tool cut short; the
     steer is not failed but run in the turn after it, consumed exactly
-    once (where the adapter has a receipt; agy has none)."""
+    once (reported so where the adapter has a receipt; agy has none)."""
     runners.start(hosts[0])
     token = f"{int(time.time() * 1000) % 1000000:06d}"
     steered = f"STEER-{token}"

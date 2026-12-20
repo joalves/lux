@@ -161,7 +161,7 @@ func handshakeWith(t *testing.T, init string, cfg proto.ShimConfig) (map[string]
 			fmt.Fprintf(toAdapter, `{"jsonrpc":"2.0","id":%d,"result":%s}`+"\n", m.ID, res)
 		}
 	}()
-	if err := a.handshake(cfg); err != nil {
+	if err := a.handshake(t.Context(), cfg); err != nil {
 		t.Fatal(err)
 	}
 	return <-got, sink

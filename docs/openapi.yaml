@@ -4474,7 +4474,7 @@ components:
             - next_turn
           type: string
         receipt:
-          description: "The adapter can report when the agent read an input (a lux.input.consumed record, an input.consumed event). Each input's accepted record says whether it will: it will not for Codex below 0.155, Claude Code without msg_lifecycle_v1, or an opencode command lux did not build."
+          description: "The adapter can report when the agent read an input (a lux.input.consumed record, an input.consumed event). Each input's accepted record says whether it will: it will not for Codex below 0.155, Claude Code without msg_lifecycle_v1, OpenCode 2.x, or an opencode command lux did not build."
           type: boolean
       type: object
     StreamData:

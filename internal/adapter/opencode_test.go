@@ -9,11 +9,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1395,12 +1398,49 @@ func TestOpenCodeTerminalRefusalBeforeStreamRegistration(t *testing.T) {
 	}
 }
 
-// The command gets a loopback --port only when lux builds it.
+// fakeCLI is an executable that answers --version with version (nothing
+// if empty) and otherwise prints the arguments it was started with.
+func fakeCLI(t *testing.T, version string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "opencode")
+	script := "#!/bin/sh\nfor a; do [ \"$a\" = --version ] && { [ -n \"$V\" ] && echo \"$V\"; exit 0; }; done\necho \"args: $*\"\n"
+	if err := os.WriteFile(p, []byte(strings.Replace(script, "$V", version, 2)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// startedWith is what the agent is started with when argv runs.
+func startedWith(t *testing.T, argv []string) string {
+	t.Helper()
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	if err != nil {
+		t.Fatalf("%q: %v", argv, err)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// The command gets a loopback --port only when lux builds it, and then
+// only for OpenCode 1.x: 2.x refuses the flags (it runs a private server
+// of its own). Which one runs is asked of the CLI itself, as it starts.
 func TestOpenCodeCommand(t *testing.T) {
-	a := NewOpenCode()
-	argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode", "acp"}, Workdir: "/w"})
-	if len(argv) != 6 || argv[2] != "--port" || argv[4] != "--hostname" || argv[5] != "127.0.0.1" || a.bus == nil || a.bus.dir != "/w" {
-		t.Fatalf("argv %q", argv)
+	for _, c := range []struct{ version, want string }{
+		{"1.19.6", "args: acp --port P --hostname 127.0.0.1"},
+		{"1.19.6-dev", "args: acp --port P --hostname 127.0.0.1"},
+		{"", "args: acp --port P --hostname 127.0.0.1"}, // no answer: as before
+		{"opencode v2.6.4", "args: acp"},
+		{"opencode v2.7.0-beta.1", "args: acp"},
+		{"opencode v10.0.0", "args: acp"},
+	} {
+		a := NewOpenCode()
+		argv, _ := a.Command(proto.ShimConfig{Command: []string{fakeCLI(t, c.version), "acp"}, Workdir: "/w"})
+		if a.bus == nil || a.bus.dir != "/w" || a.steerBus() == nil {
+			t.Fatalf("%s: bus %+v", c.version, a.bus)
+		}
+		got := strings.Replace(startedWith(t, argv), strconv.Itoa(a.bus.port), "P", 1)
+		if got != c.want {
+			t.Fatalf("%q: started with %q, want %q", c.version, got, c.want)
+		}
 	}
 	for _, cmd := range [][]string{{"opencode", "acp", "--port", "5000"}, {"my-agent"}, {"wrapper", "--acp", "--readiness-port", "4097"}, {"wrapper", "--port", "x"},
 		{"wrapper", "--port", "5000", "--port"}, {"wrapper", "--port=5000", "--port=x"}} {
@@ -1413,6 +1453,98 @@ func TestOpenCodeCommand(t *testing.T) {
 	}
 	if argv, _ := NewACP().Command(proto.ShimConfig{Command: []string{"opencode", "acp"}}); len(argv) != 2 {
 		t.Fatalf("generic acp %q", argv)
+	}
+}
+
+// A command lux builds runs as 1.x was, with its server flags and no
+// version switch, when there is no /bin/sh to run the switch, or when the
+// shim cannot find the CLI (its start fails, naming it); a CLI found on
+// the workload's PATH gets the switch.
+func TestOpenCodeCommandWithoutShellOrBinary(t *testing.T) {
+	old := binSh
+	t.Cleanup(func() { binSh = old })
+	flags := func(a *ACP, cli string) []string {
+		return []string{cli, "acp", "--port", strconv.Itoa(a.bus.port), "--hostname", "127.0.0.1"}
+	}
+	cli := fakeCLI(t, "opencode v2.6.4")
+
+	binSh = filepath.Join(t.TempDir(), "no-sh")
+	a := NewOpenCode()
+	if argv, _ := a.Command(proto.ShimConfig{Command: []string{cli, "acp"}}); !slices.Equal(argv, flags(a, cli)) {
+		t.Fatalf("no /bin/sh: %q", argv)
+	}
+	binSh = old
+
+	for _, name := range []string{"opencode-lux-test-missing", "/nonexistent/opencode"} {
+		a := NewOpenCode()
+		a.WorkloadEnv([]string{"PATH=" + t.TempDir()})
+		if argv, _ := a.Command(proto.ShimConfig{Command: []string{name, "acp"}}); !slices.Equal(argv, flags(a, name)) {
+			t.Fatalf("%s missing: %q", name, argv)
+		}
+	}
+
+	// A name only the workload's PATH has, so the test process's PATH
+	// cannot stand in for it.
+	onPath := filepath.Join(filepath.Dir(cli), "opencode-lux-test")
+	if err := os.Rename(cli, onPath); err != nil {
+		t.Fatal(err)
+	}
+	a = NewOpenCode()
+	a.WorkloadEnv([]string{"PATH=/nonexistent:" + filepath.Dir(onPath)})
+	if argv, _ := a.Command(proto.ShimConfig{Command: []string{"opencode-lux-test", "acp"}}); argv[0] != "/bin/sh" || startedWith(t, append(argv[:len(argv)-2:len(argv)-2], onPath, "acp")) != "args: acp" {
+		t.Fatalf("on the workload's PATH: %q", argv)
+	}
+}
+
+// A CLI whose --version hangs is started as 1.x (with --port) once the
+// probe's bound passes, and one that answers at once without waiting for
+// it; either way no process of the probe outlives the agent's start.
+func TestOpenCodeCommandVersionProbeBounded(t *testing.T) {
+	old := versionProbeSecs
+	versionProbeSecs = 2
+	t.Cleanup(func() { versionProbeSecs = old })
+	hang := filepath.Join(t.TempDir(), "opencode")
+	if err := os.WriteFile(hang, []byte("#!/bin/sh\nfor a; do [ \"$a\" = --version ] && exec sleep 300; done\necho \"args: $*\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		bin, want string
+		min, max  time.Duration
+	}{
+		{hang, "args: acp --port P --hostname 127.0.0.1", 1500 * time.Millisecond, 8 * time.Second},
+		{fakeCLI(t, "1.18.27"), "args: acp --port P --hostname 127.0.0.1", 0, 1500 * time.Millisecond},
+		{fakeCLI(t, "opencode v2.6.4"), "args: acp", 0, 1500 * time.Millisecond},
+	} {
+		a := NewOpenCode()
+		argv, _ := a.Command(proto.ShimConfig{Command: []string{c.bin, "acp"}, Workdir: "/w"})
+		cmd := exec.Command(argv[0], argv[1:]...)
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		start := time.Now()
+		done := make(chan struct{})
+		var out []byte
+		var err error
+		go func() { out, err = cmd.Output(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			t.Fatalf("%s: not started", c.bin)
+		}
+		took := time.Since(start)
+		got := strings.Replace(strings.TrimSpace(string(out)), strconv.Itoa(a.bus.port), "P", 1)
+		if err != nil || got != c.want || took < c.min || took > c.max {
+			t.Fatalf("%s: started with %q (%v) after %v, want %q in [%v, %v]", c.bin, got, err, took, c.want, c.min, c.max)
+		}
+		// The agent has exited: nothing of its process group may be left
+		// (the probe, the watchdog, its sleep).
+		left := syscall.Kill(-cmd.Process.Pid, 0) == nil
+		for end := time.Now().Add(time.Second); left && time.Now().Before(end); left = syscall.Kill(-cmd.Process.Pid, 0) == nil {
+			time.Sleep(20 * time.Millisecond)
+		}
+		if left {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			t.Fatalf("%s: a process of the probe outlived the start", c.bin)
+		}
 	}
 }
 

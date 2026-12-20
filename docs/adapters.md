@@ -19,7 +19,7 @@ The adapter runs inside the container, in `lux-shim`. Pick one with
 | `acp` | any [ACP](https://agentclientprotocol.com) agent | `session/prompt` | `image` blocks, if the agent advertised `promptCapabilities.image` | queued until the turn ends | `session/cancel` | cancel, close stdin | `session/load` if the agent supports it |
 | `claude-code` | `claude -p --input-format stream-json --output-format stream-json --verbose` | a `user` JSON line, with a `uuid` | `image` blocks (base64 source) | written at once; read at the next step | `control_request` interrupt | **SIGINT** (ends the turn cleanly) | `--resume <session id>` |
 | `codex` | `codex app-server` | `turn/start` | `localImage` items (the files in `$LUX_INPUTS`) | `turn/steer`; read at the next step | `turn/interrupt` | interrupt, close stdin | `thread/resume` |
-| `opencode` | `opencode acp --port <p> --hostname 127.0.0.1` | as `acp` | `file` parts (data URLs) in `prompt_async`; as `acp` over ACP | joined to the running turn; read at the next step | as `acp` | as `acp` | as `acp` |
+| `opencode` | `opencode acp`, with `--port <p> --hostname 127.0.0.1` on 1.x only; a command lux builds runs as `/bin/sh -c '<version switch>' opencode <argv>`, which asks `<argv> --version` and execs `<argv>` (with the flags on 1.x), and `lux.workload.command` records that wrapper, for 1.x Runs too | as `acp` | 1.x: `file` parts (data URLs) in `prompt_async`; as `acp` over ACP | joined to the running turn; read at the next step (2.x: `_session/steering`) | as `acp` | as `acp` | as `acp` |
 | `agy` | `agy acp` (the [Antigravity CLI](#antigravity-cli-agy)) | as `acp` | as `acp` | a second `session/prompt`, joined to the running turn; read at the next step | as `acp` | as `acp` | as `acp` |
 
 The exact messages, verified against the real CLIs, are in
@@ -32,33 +32,35 @@ resumed on another host with its conversation intact.
 
 Verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode 1.19.6 (native
 linux-arm64 binaries through an LLM gateway; the per-fact evidence is in
-[agent-protocols.md](agent-protocols.md)).
+[agent-protocols.md](agent-protocols.md)); the `opencode (2.x)` column against OpenCode
+2.6.4 ([agent-protocols.md §3b](agent-protocols.md#3b-opencode-2x-acp-opencode-acp-264)).
+agy is described in [its own section](#antigravity-cli-agy).
 The `acp` column is the generic ACP adapter: what any ACP agent gets, from the spec
 (OpenCode's ACP side is the live evidence where noted).
 
 ✅ verified on that version · ⚠️ partial (says what) · ❌ not possible with that CLI's
 protocol (evidence) · 🔧 lux gap (size)
 
-| Capability | claude-code | codex | opencode | acp (generic) |
-| --- | --- | --- | --- | --- |
-| Session id reported | ✅ 2.1.353: `session_id` on `system/init` (and on every lifecycle frame) | ✅ 0.179.0: `thread/start` `thread.id` | ✅ 1.19.6: `session/new` `sessionId` | ✅ `session/new` `sessionId` (spec; live on OpenCode) |
-| Steer `lands` | ✅ `next_step` | ✅ `next_step` | ✅ `next_step` | ✅ `next_turn` (lux queues) |
-| Receipt (`input.consumed`) | ✅ 2.1.353: `command_lifecycle` `started` | ✅ 0.179.0: `userMessage` `item/started` with `clientId` (Codex ≥ 0.155; none on older) | ✅ 1.19.6 with OpenCode's server up: first assistant `message.updated` whose `parentID` is the steer's id; ⚠️ none without the server (a second `session/prompt`) | ❌ ACP has no per-prompt read signal (the `session/prompt` result comes only at the turn's end) |
-| Steer joins the running turn | ✅ 2.1.353 when a tool call follows (3/3) | ✅ 0.179.0 (9/9); from 0.163 read **during** the running tool, not after it (see below) | ✅ 1.19.6 (`prompt_async`, 3/3) | ❌ spec leaves a second prompt undefined; lux queues it for the next turn |
-| Steer in the final step → next turn | ✅ 2.1.353: the turn ends, the line runs as the next turn (3/3) | n/a: joins the same turn (2/2) | n/a: joins the running loop (1.18.31 5/5; the final-step case not re-run on 1.19.6) | n/a: always the next turn |
-| Interrupt keeps unread steers (resend) | ✅ 2.1.353 keeps the queued line itself (`still_queued`) and runs it next, nothing resent (3/3); ≤ 2.1.280: lux resends on `cancelled`/`discarded` (unit tests) | ✅ Codex drops a steer still unread at the interrupt (3/3); lux starts the next turn with it. ⚠️ from 0.163 a steer is usually already read (consumed) when the interrupt comes: it stays in the conversation, is not resent, and the interrupted turn may end without acting on it (2/2) | ✅ 1.19.6: the cancelled loop leaves the steer stored, unanswered (2/2); lux sends it again via `prompt_async` (fake tests) | ✅ queued prompts stay queued and run after the cancelled turn (lux) |
-| Stop clean (how) | ✅ 2.1.353 SIGINT: aborted `result`, transcript written, exit **0** (was 130) (1/1); SIGTERM would lose the turn (1/1) | ✅ 0.179.0 `turn/interrupt` + close stdin: exit 0 at once, `thread/resume` finds the turn `interrupted` (1/1) | ⚠️ `session/cancel` verified (2/2); the close-stdin exit not timed on 1.19.6 | ⚠️ `session/cancel` + close stdin (spec; agent-specific exit) |
-| Resume same session | ✅ `--resume <id>` (1/1) | ✅ `thread/resume` then `turn/start` (1/1) | ✅ `session/load` (1/1) | ✅ `session/load` when `loadSession` (spec) |
-| Resume after a move to another host, conversation intact | ✅ 2.1.353: fresh HOME + transcript copied, other cwd: recalled the word (1/1) | ✅ 0.179.0: fresh HOME + `~/.codex` copied: recalled (1/1) | ✅ 1.19.6: fresh HOME + `~/.local/share/opencode` copied: replayed and recalled (1/1) | ⚠️ depends on where the agent keeps its session (lux needs it on a state volume) |
-| Images | ✅ base64 `image` blocks (1/1) | ✅ `localImage` paths (1/1) | ✅ ACP `image` and `prompt_async` `file` data URL (1/1 each; model entry must allow images) | ✅ `image` blocks when `promptCapabilities.image` (spec; live on OpenCode) |
-| MCP http servers (+ headers) | ✅ `--mcp-config`; header on every request; model called the tool (1/1) | ✅ `-c mcp_servers.*` + `env_http_headers`; model-initiated `mcpToolCall` seen (1/1) | ⚠️ `session/new` `mcpServers`: connected with headers (1/1); a model call not seen | ✅ when `mcpCapabilities.http` (spec) |
-| Compaction reported | ✅ `compact_boundary` (1/1) | ✅ `contextCompaction` item (1/1) | ✅ bus `session.compacted` (1/1) | ❌ ACP has no compaction update |
-| Compaction summary text | ✅ synthetic summary line (1/1) | ❌ with Codex's built-in OpenAI provider: compacted remotely, `message: ""`, encrypted (1/1); ⚠️ a custom `model_providers` entry gives text (0.145.0, not re-run) | ✅ stored `summary: true` message (1/1) | ❌ |
-| Child / subagent sessions relayed | ⚠️ 2.1.353 (1/1): relayed as raw `claude.system` `task_started`/`task_updated`/`task_notification` (with `tool_use_id`, `summary`) and the subagent's prompt line (`parent_tool_use_id`, `agent_id`); the subagent's own steps are not streamed. 🔧 no structured lux records as for OpenCode (small) | ✅ child thread on the same connection, relayed, kept off the Run's turn (1/1) | ✅ `opencode.session`/`task`/`part`/`message` from the bus (1/1) | ❌ ACP shows only its own session |
-| Secret redaction of streamed output | ✅ lux side: stream deltas joined before redaction (unit tests; not CLI-dependent) | ✅ same (`*delta` notifications) | ✅ same (ACP chunks, bus text cut and redacted) | ✅ same |
-| Permission handling headless | ✅ caller passes `--permission-mode bypassPermissions` | ✅ `approval_policy=never`; requests answered in their own shape (**fixed**: `accept` for `item/*/requestApproval`, verified 0.155.1 + 0.179.0) | ✅ ACP `allow_once`; child sessions allowed over HTTP (1.18.21 capture) | ✅ first `allow_once` option |
-| Usage / turn-end data | ✅ `claude.turn_end` with `result.usage`; `total_cost_usd` on `claude.result` | ✅ `codex.turn_end` with the turn's last `thread/tokenUsage/updated` (no cost) | ✅ `acp.turn_end` with the prompt result's `usage`; `usage_update` cost (0 via a custom provider) | ✅ `acp.turn_end` with `usage` if the agent sends it |
-| Activity idle/busy source | lifecycle frames + `result` | `turn/started` / `turn/completed` | lux's ACP turns + bus `session.status` (also loops a client started) | lux's ACP turns |
+| Capability | claude-code | codex | opencode (1.x) | opencode (2.x) | acp (generic) |
+| --- | --- | --- | --- | --- | --- |
+| Session id reported | ✅ 2.1.353: `session_id` on `system/init` (and on every lifecycle frame) | ✅ 0.179.0: `thread/start` `thread.id` | ✅ 1.19.6: `session/new` `sessionId` | ✅ 2.6.4: `session/new` `sessionId` | ✅ `session/new` `sessionId` (spec; live on OpenCode) |
+| Steer `lands` | ✅ `next_step` | ✅ `next_step` | ✅ `next_step` | ✅ `next_step` | ✅ `next_turn` (lux queues) |
+| Receipt (`input.consumed`) | ✅ 2.1.353: `command_lifecycle` `started` | ✅ 0.179.0: `userMessage` `item/started` with `clientId` (Codex ≥ 0.155; none on older) | ✅ 1.19.6 with OpenCode's server up: first assistant `message.updated` whose `parentID` is the steer's id; ⚠️ none without the server (a second `session/prompt`) | ❌ 2.6.4: nothing on ACP says when a `_session/steering` steer is read (5/5); OpenCode's `session.inbox.delivered` stays inside its private server | ❌ ACP has no per-prompt read signal (the `session/prompt` result comes only at the turn's end) |
+| Steer joins the running turn | ✅ 2.1.353 when a tool call follows (3/3) | ✅ 0.179.0 (9/9); from 0.163 read **during** the running tool, not after it (see below) | ✅ 1.19.6 (`prompt_async`, 3/3) | ✅ 2.6.4: `_session/steering` answered `injected`, read at the next step (3/3); a second `session/prompt` is refused | ❌ spec leaves a second prompt undefined; lux queues it for the next turn |
+| Steer in the final step → next turn | ✅ 2.1.353: the turn ends, the line runs as the next turn (3/3) | n/a: joins the same turn (2/2) | n/a: joins the running loop (1.18.31 5/5; the final-step case not re-run on 1.19.6) | n/a: joins the same turn (2/2) | n/a: always the next turn |
+| Interrupt keeps unread steers (resend) | ✅ 2.1.353 keeps the queued line itself (`still_queued`) and runs it next, nothing resent (3/3); ≤ 2.1.280: lux resends on `cancelled`/`discarded` (unit tests) | ✅ Codex drops a steer still unread at the interrupt (3/3); lux starts the next turn with it. ⚠️ from 0.163 a steer is usually already read (consumed) when the interrupt comes: it stays in the conversation, is not resent, and the interrupted turn may end without acting on it (2/2) | ✅ 1.19.6: the cancelled loop leaves the steer stored, unanswered (2/2); lux sends it again via `prompt_async` (fake tests) | ✅ 2.6.4: OpenCode keeps the injected steer and reads it with the next `session/prompt` (2/2); lux sends an empty one at once if no input waits (fake tests) | ✅ queued prompts stay queued and run after the cancelled turn (lux) |
+| Stop clean (how) | ✅ 2.1.353 SIGINT: aborted `result`, transcript written, exit **0** (was 130) (1/1); SIGTERM would lose the turn (1/1) | ✅ 0.179.0 `turn/interrupt` + close stdin: exit 0 at once, `thread/resume` finds the turn `interrupted` (1/1) | ⚠️ `session/cancel` verified (2/2); the close-stdin exit not timed on 1.19.6 | ✅ 2.6.4: `session/cancel` resolves `cancelled` (2/2); stdin close ends `acp` and its private server within 1.5 s (6/6) | ⚠️ `session/cancel` + close stdin (spec; agent-specific exit) |
+| Resume same session | ✅ `--resume <id>` (1/1) | ✅ `thread/resume` then `turn/start` (1/1) | ✅ `session/load` (1/1) | ✅ `session/load` (1/1) | ✅ `session/load` when `loadSession` (spec) |
+| Resume after a move to another host, conversation intact | ✅ 2.1.353: fresh HOME + transcript copied, other cwd: recalled the word (1/1) | ✅ 0.179.0: fresh HOME + `~/.codex` copied: recalled (1/1) | ✅ 1.19.6: fresh HOME + `~/.local/share/opencode` copied: replayed and recalled (1/1) | ✅ 2.6.4: whole HOME moved to another path: replayed and answered (1/1); `session/load` with another cwd fails | ⚠️ depends on where the agent keeps its session (lux needs it on a state volume) |
+| Images | ✅ base64 `image` blocks (1/1) | ✅ `localImage` paths (1/1) | ✅ ACP `image` and `prompt_async` `file` data URL (1/1 each; model entry must allow images) | ✅ ACP `image` block (1/1) | ✅ `image` blocks when `promptCapabilities.image` (spec; live on OpenCode) |
+| MCP http servers (+ headers) | ✅ `--mcp-config`; header on every request; model called the tool (1/1) | ✅ `-c mcp_servers.*` + `env_http_headers`; model-initiated `mcpToolCall` seen (1/1) | ⚠️ `session/new` `mcpServers`: connected with headers (1/1); a model call not seen | ✅ `session/new` `mcpServers`: used, header on every request (1/1) | ✅ when `mcpCapabilities.http` (spec) |
+| Compaction reported | ✅ `compact_boundary` (1/1) | ✅ `contextCompaction` item (1/1) | ✅ bus `session.compacted` (1/1) | ✅ `compaction_update` `completed`, asked for with `session.compaction` (1/1) | ❌ ACP has no compaction update |
+| Compaction summary text | ✅ synthetic summary line (1/1) | ❌ with Codex's built-in OpenAI provider: compacted remotely, `message: ""`, encrypted (1/1); ⚠️ a custom `model_providers` entry gives text (0.145.0, not re-run) | ✅ stored `summary: true` message (1/1) | ✅ the update's `summary` blocks (1/1) | ❌ |
+| Child / subagent sessions relayed | ⚠️ 2.1.353 (1/1): relayed as raw `claude.system` `task_started`/`task_updated`/`task_notification` (with `tool_use_id`, `summary`) and the subagent's prompt line (`parent_tool_use_id`, `agent_id`); the subagent's own steps are not streamed. 🔧 no structured lux records as for OpenCode (small) | ✅ child thread on the same connection, relayed, kept off the Run's turn (1/1) | ✅ `opencode.session`/`task`/`part`/`message` from the bus (1/1) | ✅ `opencode/session/child_update` notifications, relayed unchanged (1/1) | ❌ ACP shows only its own session |
+| Secret redaction of streamed output | ✅ lux side: stream deltas joined before redaction (unit tests; not CLI-dependent) | ✅ same (`*delta` notifications) | ✅ same (ACP chunks, bus text cut and redacted) | ✅ same (ACP chunks) | ✅ same |
+| Permission handling headless | ✅ caller passes `--permission-mode bypassPermissions` | ✅ `approval_policy=never`; requests answered in their own shape (**fixed**: `accept` for `item/*/requestApproval`, verified 0.155.1 + 0.179.0) | ✅ ACP `allow_once`; child sessions allowed over HTTP (1.18.21 capture) | ✅ ACP `allow_once` (`once`) (1/1 with `permission: {bash: "ask"}`) | ✅ first `allow_once` option |
+| Usage / turn-end data | ✅ `claude.turn_end` with `result.usage`; `total_cost_usd` on `claude.result` | ✅ `codex.turn_end` with the turn's last `thread/tokenUsage/updated` (no cost) | ✅ `acp.turn_end` with the prompt result's `usage`; `usage_update` cost (0 via a custom provider) | ✅ `acp.turn_end` with the prompt result's `usage`, as 1.x | ✅ `acp.turn_end` with `usage` if the agent sends it |
+| Activity idle/busy source | lifecycle frames + `result` | `turn/started` / `turn/completed` | lux's ACP turns + bus `session.status` (also loops a client started) | lux's ACP turns (no bus) | lux's ACP turns |
 
 Notes:
 
@@ -105,13 +107,18 @@ was accepted as records of their own, each at most once per request id
   A runner or luxd from before these records ignores the two later types.
 - A Run says what its adapter does before anything is sent:
   `steer: {lands, receipt}` on `GET /v1/runs/{id}`. The accepted record is
-  what holds for each input (a Codex older than 0.155 has no receipt).
+  what holds for each input (a Codex older than 0.155 has no receipt, nor
+  has OpenCode 2.x). Clients decide whether to wait for
+  `lux.input.consumed` by each input's `lux.input` `receipt` field, not
+  the Run's static `steer.receipt`: that one is per adapter, and says
+  `true` for `opencode` even when the Run's OpenCode is 2.x.
 
 | Adapter | `lands` | `receipt` | accepted | consumed | failed |
 | --- | --- | --- | --- | --- | --- |
 | `claude-code` | `next_step` | yes | `command_lifecycle` `queued` | `command_lifecycle` `started` | `refused` (`claude: the message was refused`); `cancelled`/`discarded` while the Run stops (`the Run stopped before the agent read it`); `cancelled`/`discarded` a 4th time on a live Run, after 3 resends (`claude: the message was cancelled 4 times by interrupts`); a failed write |
 | `codex` | `next_step` | from Codex 0.155 | `turn/start` or `turn/steer` result | `item/started` of the `userMessage` whose `clientId` is the request id | a `turn/steer` refusal other than a stale turn; the Run stopping before it was read |
-| `opencode` | `next_step` | yes, with OpenCode's server up | the steer stored (`prompt_async` 204), or a second `session/prompt` written | the first assistant `message.updated` whose `parentID` is the message id of this steer or of a later one lux sent | the Run stopping before it was read; a failed write; stored and not seen read when its loop ended normally (uncertain: never sent again); OpenCode idle for 2 minutes with it unread after sending it again past an interrupt, or never storing it |
+| `opencode` (1.x) | `next_step` | yes, with OpenCode's server up | the steer stored (`prompt_async` 204), or a second `session/prompt` written | the first assistant `message.updated` whose `parentID` is the message id of this steer or of a later one lux sent | the Run stopping before it was read; a failed write; stored and not seen read when its loop ended normally (uncertain: never sent again); OpenCode idle for 2 minutes with it unread after sending it again past an interrupt, or never storing it |
+| `opencode` (2.x) | `next_step` | no | `_session/steering` answered `injected` (or, with no turn running, the next turn's `session/prompt` written) | — | a failed write |
 | `agy` | `next_step` | no | its `session/prompt` written | — | a failed write |
 | `acp` | `next_turn` | no | its `session/prompt` written | — | a failed write |
 | `generic` | `next_step` | no | written to stdin | — | a failed write |
@@ -122,8 +129,11 @@ agent drops what was steered into it and not yet read. lux sends those
 inputs again, in the order they came and under the same request ids, as
 the next turn: they are consumed there, once, and never failed. Only a Run
 that is stopping fails them. Per adapter: Codex, the unread steers start
-the next `turn/start`; OpenCode, they go again through `prompt_async`
-(under a new message id) once the cancelled loop ends; Claude Code, a line
+the next `turn/start`; OpenCode 1.x, they go again through `prompt_async`
+(under a new message id) once the cancelled loop ends; OpenCode 2.x keeps
+them itself and reads them with the next `session/prompt` (lux sends an
+empty one at once if no input is waiting to start that turn; no receipt);
+Claude Code, a line
 reported `cancelled` or `discarded` after an interrupt is written again
 with a new `uuid`, up to 3 times (Claude Code 2.1.353 no longer cancels a
 line queued behind an interrupted turn: it runs it as the next turn
@@ -187,7 +197,25 @@ Per agent:
   mode hands new input to the model): `input.consumed` comes then, and the
   model may run the steer's own tool before the running one ends. An
   interrupt right after such a steer finds it read: it is not sent again.
-- **OpenCode:** the adapter adds `--port <free port> --hostname 127.0.0.1`
+- **OpenCode 2.x** (2.6.4): the same command, `opencode acp`, refuses
+  `--port` and `--hostname` and always runs a private server of its own
+  (a child process ended with `acp`, on a port and password lux is never
+  told; never the shared background service). So lux runs the command
+  through `/bin/sh -c`, which asks the CLI `--version` first and adds the
+  1.x flags only below 2 (then `exec`s it: the same process). The adapter
+  knows which it got from `initialize` (`agentInfo.version`). With 2.x:
+  input during a turn goes as OpenCode's `_session/steering` request and
+  is read at the next step, in the same turn (also during the final step);
+  there is **no receipt** (`receipt: false`, no `lux.input.consumed`).
+  Input that finds no turn running (OpenCode answers `promptRequired`, or
+  refuses the request) starts the next turn. A steer OpenCode took and did
+  not read when its turn was cancelled (or that it took just as the turn
+  ended) is kept by OpenCode and read with the next `session/prompt`; lux
+  sends an empty one at once when no input waits, so the Run does not go
+  idle with it unread. Activity follows lux's turns only (as `acp`);
+  compactions and child sessions come over ACP (below). The Run's
+  `steer.receipt` still says `true` (see above).
+- **OpenCode 1.x:** the adapter adds `--port <free port> --hostname 127.0.0.1`
   to an `opencode acp` command, so OpenCode's HTTP server runs in the same
   process, on loopback only, without credentials of its own. A steer goes
   through its `prompt_async` under a message id lux chooses, and the event
@@ -359,7 +387,9 @@ Agents authenticate however they normally do, through secrets:
   secret).
 - **OpenCode:** its `auth.json` (keys) and `opencode.json` (providers and
   model) as file secrets under `~/.local/share/opencode/` and
-  `~/.config/opencode/`.
+  `~/.config/opencode/`. 2.x reads both (it migrates a 1.x `provider`
+  block), and `{env:VAR}` in `opencode.json` works for a key in an `env`
+  secret.
 - **agy:** `AGY_LLM_GATEWAY_API_KEY` as an env secret, with
   `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_WIRE_PROTOCOL` and
   `AGY_LLM_GATEWAY_MODELS` in `env` (see
@@ -441,7 +471,8 @@ symlink or from a FIFO), and a line over 16 MiB in it is skipped.
 | --- | --- | --- | --- | --- |
 | `claude-code` | `system` `compact_boundary` | the synthetic `user` line right after it | yes | yes |
 | `codex` | `item/completed` of a `contextCompaction` item | the rollout's `compacted` entry; none when Codex compacts remotely (OpenAI's provider) | no | no |
-| `opencode` | bus `session.compacted` for the Run's session | the oldest stored assistant message with `summary: true` newer than the one last reported (`GET /session/{id}/message`); a repeated `session.compacted` gives no second record | yes | no |
+| `opencode` (2.x) | `compaction_update` `status: completed` for the Run's session (lux asks for it with the client capability `session.compaction`) | its `summary` text blocks, in the update itself; compactions `session/load` replays are not reported again | yes | no (`trigger` is `""`) |
+| `opencode` (1.x) | bus `session.compacted` for the Run's session | the oldest stored assistant message with `summary: true` newer than the one last reported (`GET /session/{id}/message`); a repeated `session.compacted` gives no second record | yes | no |
 | `acp`, `agy`, `generic` | — | — | — | — |
 
 The agent's own messages are still kept as they came (`claude.system`,
@@ -458,7 +489,8 @@ lands:
 | --- | --- | --- |
 | `claude-code` | `claude.system` with `subtype: compact_boundary` | once the line after the boundary is read: directly after the boundary's relay and before the summary line's `claude.user`. Lines of another type Claude Code writes between the boundary and the summary line (`system`, `stream_event`) are relayed first, between the two. With no summary line, the record comes when the next `user`, `assistant` or `result` line (or the end of output) is read, before that line is relayed. |
 | `codex` | `codex.item/completed` with `item.type: contextCompaction` | directly after that relay when the rollout already holds the compaction's entry (Codex writes it in the same millisecond); otherwise later, once the entry is written, up to 10 s after, with Codex's later notifications in between. Never on `item/started`. |
-| `opencode` | none (`session.compacted` is read off OpenCode's bus, not relayed) | 0-10 s after the compaction, once the summary is read; usually after the turn's `acp.turn_end`. |
+| `opencode` (2.x) | `acp.compaction_update` (relayed) | right after the relayed `completed` update, before the turn's `acp.turn_end` |
+| `opencode` (1.x) | none (`session.compacted` is read off OpenCode's bus, not relayed) | 0-10 s after the compaction, once the summary is read; usually after the turn's `acp.turn_end`. |
 
 "Directly after" is among the records the adapter writes from the agent's
 output. Records lux writes for other reasons (`lux.input` for an input
@@ -486,9 +518,22 @@ not on the record itself.
 
 ## OpenCode subagents
 
-OpenCode's `task` tool runs a subagent in a **child session** of the one
-it is called from. ACP shows only the Run's own session, so a child's
-tool calls, messages and permission requests never reach lux over ACP.
+**OpenCode 2.x** reports child sessions over ACP itself: lux asks for
+them with the client capability `_meta["opencode/child-session-updates"]`,
+and each comes as an `opencode/session/child_update` notification
+(`rootSessionId`, `childSessionId`, `parentSessionId`, `depth`, `title`,
+then `type: "status"` with `status` `created` | `running` | `completed` |
+`failed` | `interrupted`, or `type: "update"` with the child's own
+`session/update`). lux relays each as an
+`acp.opencode/session/child_update` event, unchanged; the child's text
+never mixes into the Run's reply or logs. A child's permission request
+comes as an ordinary `session/request_permission`, answered like the
+Run's own. The `opencode.*` records below are 1.x's only.
+
+On **1.x**, OpenCode's `task` tool runs a subagent in a **child session**
+of the one it is called from. ACP shows only the Run's own session, so a
+child's tool calls, messages and permission requests never reach lux
+over ACP.
 With OpenCode's server up (the `opencode` adapter on a command lux
 built, or a command with a `--port` of its own), lux follows them on
 OpenCode's bus and writes these records for every session whose chain
@@ -567,7 +612,7 @@ rejects a spec that gets this wrong, at submission:
 | --- | --- |
 | `claude-code` | `$HOME/.claude` |
 | `codex` | `$HOME/.codex` |
-| `opencode` | `$HOME/.local/share/opencode` |
+| `opencode` | `$HOME/.local/share/opencode` (1.x and 2.x; 2.x keeps the conversation in its `opencode.db`) |
 | `agy` | `$HOME/.gemini/antigravity-cli` |
 
 Put the agent's home on a state volume, for example

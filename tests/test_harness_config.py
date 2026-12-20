@@ -243,3 +243,64 @@ def test_without_nested_or_real_app_images_there_is_one_tar(monkeypatch, tmp_pat
     e.extra["images"] = {"nested": None, "claude": "localhost/lux-claude:test"}
     e._hosts()
     assert saves == ["images.tar"], saves
+
+
+# ---- real agents: which opencode binary each variant gets ------------------
+
+def _fake_opencode(dir: Path, name: str, version: str) -> Path:
+    """An executable that prints version (the tests patch build._is_elf:
+    a script cannot also be an ELF binary)."""
+    p = dir / name
+    p.write_text(f"#!/bin/sh\necho '{version}'\n")
+    p.chmod(0o755)
+    return p
+
+
+@pytest.mark.parametrize("on_path,want1,want2", [
+    ({"opencode": "1.19.6"}, "opencode", None),
+    ({"opencode": "opencode v2.6.4"}, None, "opencode"),
+    ({"opencode": "1.19.6", "opencode2": "opencode v2.6.4"}, "opencode", "opencode2"),
+    ({"opencode": "something else"}, None, None),
+])
+def test_opencode_variants_find_their_major_version(monkeypatch, tmp_path, on_path, want1, want2):
+    import build
+    for name, version in on_path.items():
+        _fake_opencode(tmp_path, name, version)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("LUX_TEST_OPENCODE_BIN", raising=False)
+    monkeypatch.delenv("LUX_TEST_OPENCODE2_BIN", raising=False)
+    monkeypatch.setattr(build, "_is_elf", lambda _p: True)
+    got1, got2 = build.AGENTS["opencode"][1](), build.AGENTS["opencode2"][1]()
+    assert (got1 and Path(got1).name) == want1 and (got2 and Path(got2).name) == want2, (got1, got2)
+
+
+def test_opencode_binary_overrides(monkeypatch):
+    import build
+    monkeypatch.setenv("LUX_TEST_OPENCODE_BIN", "/opt/oc1/opencode")
+    monkeypatch.setenv("LUX_TEST_OPENCODE2_BIN", "/opt/oc2/opencode")
+    assert build.AGENTS["opencode"][1]() == "/opt/oc1/opencode"
+    assert build.AGENTS["opencode2"][1]() == "/opt/oc2/opencode"
+
+
+def test_opencode2_image_runs_it_as_opencode(monkeypatch, tmp_path):
+    """The opencode2 image holds the 2.x binary as `opencode`, the command
+    its harness runs; credentials are opencode's."""
+    import build
+    import harnesses
+    exe = _fake_opencode(tmp_path, "opencode-2.6.4", "opencode v2.6.4")
+    built = []
+    monkeypatch.setattr(build, "_is_elf", lambda _p: True)
+    monkeypatch.setattr(build, "_build_image", lambda tag, files, cf, args=None: built.append((tag, sorted(files), args)))
+    for v in build.OPENCODE_CREDENTIALS:
+        monkeypatch.setenv(v, "{}")
+    monkeypatch.setenv("LUX_TEST_OPENCODE2_BIN", str(exe))
+    monkeypatch.setenv("LUX_TEST_OPENCODE_BIN", str(tmp_path / "missing"))
+    for v in ("LUX_TEST_ANTHROPIC_API_KEY", "LUX_TEST_OPENAI_API_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    images = build.build_agent_images(True)
+    assert images["opencode2"] == "localhost/lux-opencode2:test", images
+    assert ("localhost/lux-opencode2:test", ["opencode"], {"BIN": "opencode"}) in built, built
+    h = harnesses.BY_NAME["opencode2"]
+    assert h.real_command()[0] == "opencode" and h.adapter == "opencode"
+    assert set(h.credentials) == set(build.OPENCODE_CREDENTIALS)
+    assert not h.caps.steer_receipt and h.caps.steer_joins_turn

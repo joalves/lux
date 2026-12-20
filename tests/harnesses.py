@@ -121,6 +121,21 @@ def _codex_command() -> list[str]:
     return cmd
 
 
+def _opencode_secrets() -> list[dict]:
+    """Providers in opencode.json, keys in auth.json: real user config, so
+    both are file secrets (tmpfs, never snapshotted). OpenCode 2 reads the
+    same two files (2.6.4 migrates a 1.x provider block)."""
+    return [
+        {"name": "opencode_auth", "value": _env("LUX_TEST_OPENCODE_AUTH"), "as": "file",
+         "path": "/home/agent/.local/share/opencode/auth.json"},
+        {"name": "opencode_config", "value": _opencode_config(), "as": "file",
+         "path": "/home/agent/.config/opencode/opencode.json"},
+    ]
+
+
+OPENCODE_CREDENTIALS = ("LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL")
+
+
 HARNESSES = [
     Harness(
         name="claude",
@@ -163,15 +178,23 @@ HARNESSES = [
                   compact_command=True),
         fake_command=["lux-fake", "acp"],
         real_command=lambda: ["opencode", "acp"],
-        # Providers in opencode.json, keys in auth.json: real user config, so
-        # both are file secrets (tmpfs, never snapshotted).
-        real_secrets=lambda: [
-            {"name": "opencode_auth", "value": _env("LUX_TEST_OPENCODE_AUTH"), "as": "file",
-             "path": "/home/agent/.local/share/opencode/auth.json"},
-            {"name": "opencode_config", "value": _opencode_config(), "as": "file",
-             "path": "/home/agent/.config/opencode/opencode.json"},
-        ],
-        credentials=("LUX_TEST_OPENCODE_AUTH", "LUX_TEST_OPENCODE_CONFIG", "LUX_TEST_OPENCODE_MODEL"),
+        real_secrets=_opencode_secrets,
+        credentials=OPENCODE_CREDENTIALS,
+        secret_values=_opencode_keys,
+    ),
+    # OpenCode 2.x (2.6.4): the same adapter and command; lux asks the CLI
+    # its version as it starts and leaves out the 1.x server flags. Steers
+    # go as _session/steering, read at the next step, with no receipt;
+    # compactions come over ACP with their summary.
+    Harness(
+        name="opencode2",
+        adapter="opencode",
+        caps=Caps(steer_joins_turn=True, steer_receipt=False, reports_compaction=True, compaction_summary=True,
+                  compact_command=True),
+        fake_command=["lux-fake", "acp", "--opencode2"],
+        real_command=lambda: ["opencode", "acp"],
+        real_secrets=_opencode_secrets,
+        credentials=OPENCODE_CREDENTIALS,
         secret_values=_opencode_keys,
     ),
     Harness(

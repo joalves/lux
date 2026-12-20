@@ -16,6 +16,9 @@ type rpcConn struct {
 	nextID  atomic.Int64
 	mu      sync.Mutex
 	pending map[int64]chan rpcResponse
+	// onRead: for a request startRead sent, run on readLoop's goroutine as
+	// its response is read, before the response is handed over.
+	onRead map[int64]func()
 	// closed: readLoop has returned; no response can come.
 	closed bool
 }
@@ -61,6 +64,13 @@ func (c *rpcConn) call(method string, params any) (json.RawMessage, error) {
 // start sends a request and returns once it is written; wait blocks for
 // its response.
 func (c *rpcConn) start(method string, params any) (wait func() (json.RawMessage, error), err error) {
+	return c.startRead(method, params, nil)
+}
+
+// startRead is start, with read (if not nil) run on readLoop's goroutine
+// as the response is read: in the order of the process's output, before
+// any response it wrote after this one is handed over.
+func (c *rpcConn) startRead(method string, params any, read func()) (wait func() (json.RawMessage, error), err error) {
 	id := c.nextID.Add(1)
 	ch := make(chan rpcResponse, 1)
 	c.mu.Lock()
@@ -69,10 +79,17 @@ func (c *rpcConn) start(method string, params any) (wait func() (json.RawMessage
 		return nil, fmt.Errorf("%s: process exited", method)
 	}
 	c.pending[id] = ch
+	if read != nil {
+		if c.onRead == nil {
+			c.onRead = map[int64]func(){}
+		}
+		c.onRead[id] = read
+	}
 	c.mu.Unlock()
 	if err := c.lw.send(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params}); err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
+		delete(c.onRead, id)
 		c.mu.Unlock()
 		return nil, err
 	}
@@ -121,9 +138,13 @@ func (c *rpcConn) readLoop(r io.Reader, onRequest, onNotify func(rpcMsg), other 
 			var id int64
 			_ = json.Unmarshal(m.ID, &id)
 			c.mu.Lock()
-			ch := c.pending[id]
+			ch, read := c.pending[id], c.onRead[id]
 			delete(c.pending, id)
+			delete(c.onRead, id)
 			c.mu.Unlock()
+			if read != nil {
+				read()
+			}
 			if ch != nil {
 				ch <- rpcResponse{Result: m.Result, Err: m.Error}
 			}

@@ -3,13 +3,13 @@
 Verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode 1.19.6 (native
 linux-arm64 binaries, through an LLM gateway: `claude-haiku-4-5`, `gpt-5.6-luna`,
 `claude-haiku-4-5` via a custom `@ai-sdk/anthropic` provider). First verified 2026-09-22
-against `claude` 2.1.280, `codex` 0.155.1, `opencode` 1.18.31; §7 on
-2026-12-19 against agy 1.6.1 (the Antigravity CLI). Facts that differ between
-those versions and the current ones say so in place, and the older behaviour is kept
-where lux still handles it. Each fact is tagged **(verified by running)** — confirmed by
-driving the real CLI's stdio protocol from a script — or **(from docs/source)** —
-confirmed by reading vendor docs, `--help`, npm package contents, or the published JSON
-Schema, without a live model call.
+against `claude` 2.1.280, `codex` 0.155.1, `opencode` 1.18.31; OpenCode 2.x (§3b)
+2026-12-19 against 2.6.4; §7 on 2026-12-19 against agy 1.6.1 (the Antigravity CLI).
+Facts that differ between those versions and the current ones say so in place, and the
+older behaviour is kept where lux still handles it. Each fact is tagged **(verified by
+running)** — confirmed by driving the real CLI's stdio protocol from a script — or
+**(from docs/source)** — confirmed by reading vendor docs, `--help`, npm package
+contents, or the published JSON Schema, without a live model call.
 
 All JSON below is real captured output (trimmed/pretty-printed for readability), not
 hand-written examples, unless noted otherwise.
@@ -304,7 +304,7 @@ hand-written examples, unless noted otherwise.
 
 ---
 
-## 3. OpenCode `acp` (`opencode acp`)
+## 3. OpenCode 1.x `acp` (`opencode acp`)
 
 OpenCode's `acp` subcommand implements the Agent Client Protocol (ACP) — see §4 for the
 protocol-level facts, which are largely delegated to there. This section covers
@@ -432,6 +432,126 @@ OpenCode-specific behavior.
   `available_commands_update` but still compacts. New bus events lux ignores:
   `catalog.updated`, `integration.updated`, `plugin.added`, `reference.updated`.
   `GET /doc` (OpenAPI) still has every path lux uses.
+
+## 3b. OpenCode 2.x `acp` (`opencode acp`, 2.6.4)
+
+Verified 2026-12-19 against OpenCode **2.6.4** (npm `@opencode/cli-linux-arm64@2.6.4`,
+native binary), model `claude-haiku-4-5` through a custom provider, isolated `HOME`; the
+source read at github.com/anomalyco/opencode tag `v2.6.4` (`packages/cli/src/acp/`). "N/N":
+runs that showed it / runs made. Re-runnable probe: `tests/agent-probes/opencode_acp.py`.
+Captures: `internal/adapter/testdata/opencode-2.6.4-{steer,compaction,cancel}.ndjson`.
+
+- **Command line.** `opencode acp` takes only `--login`; `--port`/`--hostname` (1.x's)
+  and the root `--auto`/`--standalone` are refused: `Unrecognized flag: --port in command
+  opencode acp`, exit 1. (verified by running, 2.6.4, 4/4) `opencode --version` prints
+  `opencode v2.6.4` (1.x: `1.19.6`) without reading stdin; also as `opencode acp
+  --version`. (verified by running, 2.6.4 and 1.19.6)
+  On the 1.x versions in production: `opencode acp --version </dev/null` prints
+  `1.18.27` / `1.18.32` and exits 0 in ~0.65 s; `initialize` with lux's 2.x-era client
+  capabilities (`session.compaction`, `_meta["opencode/child-session-updates"]`) succeeds,
+  the unknown keys ignored (`agentInfo.version` `1.18.27` / `1.18.32`, no `_meta`
+  steering); lux's built command (`/bin/sh -c '<version switch>' opencode <bin> acp`)
+  execs `<bin> acp --port P --hostname 127.0.0.1` in place (the sh's pid, nothing else
+  left in its process group), the adapter stays in 1.x mode, its server answers lux, and
+  `session/new` returns a session ~2.6 s after the start. (verified by running, npm
+  `opencode-linux-arm64@1.18.27` sha512-6PPJ+m5k…u76PcA== and `@1.18.32`
+  sha512-SDMw716o…S6s6uEgUA==, native binaries, isolated `HOME`, 2026-12-19, 1/1 each)
+- **A private server, never the background service.** `acp` always starts `opencode
+  serve --stdio --port 0` as its child (own process group, an ephemeral loopback port, a
+  random Basic-auth password in its environment only, its stdin pipe the ownership lease)
+  and talks to it over HTTP. No `service.json` is written. Stdin close, SIGTERM or SIGKILL
+  of `acp` ends the server within 1.5 s (lease EOF). (verified by running, 2.6.4, 6/6; source
+  `commands/handlers/acp.ts`, `services/standalone.ts`) Other subcommands (`opencode run`,
+  `models`, …) do start or attach to the shared background service (`opencode serve
+  --service`, setsid, `$XDG_STATE_HOME/opencode/service.json`), which keeps the
+  environment of whichever command started it. (verified by running, 2.6.4, 1/1)
+- **`initialize`:**
+  ```json
+  {"protocolVersion":1,
+   "agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":false},
+     "promptCapabilities":{"embeddedContext":true,"image":true},
+     "sessionCapabilities":{"additionalDirectories":{},"close":{},"delete":{},"fork":{},"list":{},"resume":{}},
+     "_meta":{"opencode/child-session-updates":true}},
+   "authMethods":[{"description":"Run `opencode auth login` in the terminal","name":"Login with opencode","id":"opencode-login"}],
+   "_meta":{"steering":{"supported":true}},
+   "agentInfo":{"name":"OpenCode","version":"2.6.4"}}
+  ```
+  (verified by running, 2.6.4, every probe)
+- **Steering: `_session/steering`.** `_meta.steering.supported` advertises the extension
+  request `_session/steering` `{sessionId, prompt: ContentBlock[]}` ("Interim extension
+  until ACP has native mid-turn steering", `acp/agent.ts`). While a turn runs it answers
+  `{"outcome":"injected"}` and stores the prompt in the session's inbox as a steer, which
+  the running execution reads at its next step boundary, in the same ACP turn; idle, it
+  answers `{"outcome":"promptRequired","reason":"noRunningTurn"}` and stores nothing.
+  (source `acp/turn.ts`, `core/src/session/inbox.ts`)
+  - Sent during a running shell tool: read by the next model step, the turn's reply
+    follows it, one `session/prompt` result. (verified by running, 2.6.4, 3/3)
+  - Sent while the final, text-only step streams: still read in the same turn (the agent
+    continues after its text). (verified by running, 2.6.4, 2/2)
+  - Idle: `promptRequired`. (verified by running, 2.6.4, 1/1)
+  - **No receipt.** Nothing on ACP says when a steer is read: no `user_message_chunk`
+    for it in a live turn, the prompt result's `_meta` is `{}`; OpenCode's own
+    `session.inbox.delivered` stays inside the private server. (verified by running,
+    2.6.4, 5/5; source)
+  - A second `session/prompt` during a turn is **refused**: `-32603 "Internal error:
+    Session already has an active ACP prompt: ses_…"` (1.x joined it). (verified by
+    running, 2.6.4, 1/1)
+  - `session/cancel` with an injected, unread steer: the prompt resolves `cancelled`;
+    the steer stays in OpenCode's inbox (ACP's interrupt does not resume steering) and is
+    read with the next `session/prompt`, stored just before it — an empty `prompt: []`
+    works and the reply answers the steer. (verified by running, 2.6.4, 2/2; database
+    inspected)
+  - Race in the source: if the session goes idle between `_session/steering`'s activity
+    check and its inbox write, the steer stays queued, `injected`, for the next prompt
+    (comment in `acp/turn.ts`).
+- **Session updates** seen: `available_commands_update`, `session_info_update` (title;
+  `_meta["opencode/retry"]`; compaction marker), `agent_message_chunk` (with
+  `messageId`), `tool_call` / `tool_call_update` (shell: `name: "shell"`, `kind:
+  "execute"`, `rawInput.command`; completed with `content[].content.text` and
+  `rawOutput.metadata {status, truncated, exit}`, no `rawOutput.output`), `usage_update`,
+  and on `session/load` `user_message_chunk`. Prompt result: `{stopReason, usage
+  {inputTokens, outputTokens, totalTokens, cachedReadTokens?, cachedWriteTokens?}, _meta:
+  {}}`, as 1.x. (verified by running, 2.6.4)
+- **Compaction.** `/compact` as a prompt compacts; its prompt resolves `end_turn` with no
+  usage. With `clientCapabilities.session.compaction: {}`:
+  ```json
+  {"sessionUpdate":"compaction_update","compactionId":"msg_…","status":"in_progress"}
+  {"sessionUpdate":"compaction_summary_chunk","compactionId":"msg_…","content":{"type":"text","text":"##"}}
+  {"sessionUpdate":"compaction_update","compactionId":"msg_…","status":"completed",
+   "summary":[{"type":"text","text":"## Objective\n- User provided a secret word \"kiwi\" …"}]}
+  ```
+  (`failed` with `error`, `cancelled` otherwise). Without the capability:
+  `session_info_update` with `_meta["opencode/compaction"] {status, messageId, reason:
+  manual|auto}`, no summary. (verified by running, 2.6.4, 1/1 each) `session/load`
+  replays completed compactions the same way (source `acp/replay.ts`). 1.19.6 ignores the
+  capability. (verified by running, 1.19.6, 1/1)
+- **Child sessions** (the `subagent` tool). With
+  `clientCapabilities._meta["opencode/child-session-updates"]: true`: notifications
+  `opencode/session/child_update` `{rootSessionId, childSessionId, parentSessionId, depth,
+  title, type: "status", status: created|running|completed|failed|interrupted, error?}` or
+  `{…, type: "update", update: <SessionUpdate>}`; nothing of the child in the parent's
+  stream. Without it, the child's updates of the current turn are mixed into the parent's
+  `session/update`s, each with `_meta["opencode/child-session"] {id, parentID, depth,
+  title}` (its text as plain parent `agent_message_chunk`s). (verified by running, 2.6.4,
+  1/1 each) A child's permission request is forwarded as `session/request_permission`
+  (source `acp/translate.ts`; not seen by running).
+- **Permissions.** The default policy asked nothing headless (shell, and a `write`
+  outside the cwd, ran). (verified by running, 2.6.4, 2/2) With config `permission:
+  {bash: "ask"}`: `session/request_permission` with options `once` (`allow_once`),
+  `always` (`allow_always`), `reject` (`reject_once`), as 1.x. (verified by running,
+  2.6.4, 1/1)
+- **Resume.** A new `acp` process `session/load`s a session made by an earlier one
+  (replay, then the agent answers from it), also after moving the whole `HOME` to another
+  path; the conversation is in `$XDG_DATA_HOME/opencode/opencode.db`. `session/load`
+  with another cwd than the session's fails `-32602 … does not belong to cwd`. (verified
+  by running, 2.6.4, 1/1 each)
+- **Images, MCP.** An ACP `image` block is read (the word in lux's test PNG). An HTTP MCP
+  server with `headers` is used and every request carries the header. (verified by
+  running, 2.6.4, 1/1 each)
+- **Config.** 2.x reads `~/.config/opencode/opencode.json`, migrating a 1.x `provider`
+  block (`npm`, `options.baseURL/apiKey`, `models`) to 2.x `providers`; `{env:VAR}` works;
+  a 1.x `~/.local/share/opencode/auth.json` key is used for a provider with no `apiKey`.
+  (verified by running, 2.6.4)
 
 ---
 

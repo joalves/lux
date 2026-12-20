@@ -19,8 +19,15 @@ from conftest import CLIError, fake_agent, generic, harnesses
 from env import wait_until
 from pngword import square_png, word_png
 
-# The shape each adapter gives the agent an image in (lux-fake's name).
+# The shape each adapter gives the agent a mid-turn image in (lux-fake's
+# name). OpenCode 2.x takes it over ACP (_session/steering), 1.x through
+# prompt_async: by harness, where the two differ.
 SHAPES = {"claude-code": "claude", "codex": "codex-local", "acp": "acp", "opencode": "opencode-file", "agy": "acp"}
+HARNESS_SHAPES = {"opencode2": "acp"}
+
+
+def _shape(harness) -> str:
+    return HARNESS_SHAPES.get(harness.harness.name) or SHAPES[harness.harness.adapter]
 
 
 def _seen(data: bytes, shape: str, typ: str = "image/png") -> str:
@@ -53,7 +60,7 @@ def test_images_reach_the_agent_and_survive_a_move(lux, runners, hosts, harness,
         pytest.skip("test_real_agent_reads_an_image covers the real CLIs")
     a, b = hosts[0], hosts[1]
     runners.start(a)
-    shape = SHAPES[harness.harness.adapter]
+    shape = _shape(harness)
     prompt_img, steer_img, steer_img2 = square_png(10), square_png(120), square_png(240)
     spec = harness.spec("echo prompt-done", workload={
         "attachments": [{"name": "first.png", "contentType": "image/png", "data": base64.b64encode(prompt_img).decode()}]})
@@ -134,7 +141,7 @@ def test_interrupt_resends_images(lux, runners, hosts, harness, tmp_path):
     if harness.real:
         pytest.skip("scripted timing")
     runners.start(hosts[0])
-    shape = SHAPES[harness.harness.adapter]
+    shape = _shape(harness)
     run_id = lux.submit(harness.spec("echo ready"))
     lux.wait_activity(run_id, "idle", timeout=harness.timeout)
     img = square_png(77)

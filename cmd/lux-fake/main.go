@@ -5,6 +5,8 @@
 //	lux-fake [--no-mcp-http]                   ACP (JSON-RPC over stdio);
 //	                                           --no-mcp-http: without the
 //	                                           HTTP MCP capability
+//	lux-fake acp --opencode2                   ACP as OpenCode 2 speaks it
+//	                                           (opencode2.go)
 //	lux-fake acp --agy                         ACP as the Antigravity CLI
 //	                                           speaks it (agy.go)
 //	lux-fake -p --input-format stream-json …   Claude Code's stream-json
@@ -70,6 +72,8 @@ import (
 
 func main() {
 	switch {
+	case slices.Contains(os.Args, "--version"):
+		fmt.Println(fakeVersion())
 	case len(os.Args) > 1 && os.Args[1] == "plain":
 		plain()
 	case len(os.Args) > 1 && os.Args[1] == "serve":
@@ -565,8 +569,14 @@ type rpcMsg struct {
 // step, and every prompt of the turn gets its result when the turn ends.
 // With --port it also serves OpenCode's HTTP server (opencode.go).
 func acp() {
+	refuseServerFlags()
+	v2 := slices.Contains(os.Args, "--opencode2")
 	a := newAgent()
 	oc := &opencodeServer{a: a}
+	// OpenCode 2: steers a cancelled turn left unread (held), read with
+	// the next prompt; standard: the client asked for compaction updates.
+	var held []prompt
+	standard := false
 	ag := &agyMode{on: slices.Contains(os.Args, "--agy")}
 	var pmu sync.Mutex
 	pending := map[string]chan json.RawMessage{}
@@ -682,6 +692,16 @@ func acp() {
 			time.Sleep(20 * time.Millisecond)
 			c, ok = a.startTurnThen(first1)
 		}
+		if v2 {
+			// Steers held from a cancelled turn are read first, then the
+			// prompt, at the turn's first step.
+			a.mu.Lock()
+			if len(held) > 0 {
+				order := append(append(held, first), a.steer...)
+				first, a.steer, held = order[0], order[1:], nil
+			}
+			a.mu.Unlock()
+		}
 		ag.step(func(text string) { update("agent_thought_chunk", text) })
 		oc.status(true)
 		stop := "end_turn"
@@ -708,6 +728,20 @@ func acp() {
 		a.compact = oc.compact
 		a.subagent = oc.subagent
 	}
+	// replayCompaction: how session/load replays a compaction (OpenCode 2).
+	var replayCompaction func(summary string)
+	if v2 {
+		replayCompaction = v2Compact(a, func() bool { return standard }, rpc)
+		a.compact = func(summary string) {
+			a.recordEntry(entry{Role: "compaction", Text: summary})
+			replayCompaction(summary)
+		}
+		a.dropped = func(ps []prompt) {
+			a.mu.Lock()
+			held = append(held, ps...)
+			a.mu.Unlock()
+		}
+	}
 	for sc := scanner(); sc.Scan(); {
 		var m rpcMsg
 		if json.Unmarshal(sc.Bytes(), &m) != nil {
@@ -732,10 +766,15 @@ func acp() {
 		_ = json.Unmarshal(m.Params, &p)
 		switch m.Method {
 		case "initialize":
-			reply(m.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true,
+			res := map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true,
 				"mcpCapabilities":    map[string]bool{"http": !slices.Contains(os.Args, "--no-mcp-http"), "sse": false},
 				"promptCapabilities": map[string]bool{"image": !slices.Contains(os.Args, "--no-images"), "audio": false, "embeddedContext": false}},
-				"agentInfo": map[string]string{"name": "lux-fake", "version": "1"}})
+				"agentInfo": map[string]string{"name": "lux-fake", "version": "1"}}
+			if v2 {
+				v2Init(res)
+				standard = clientCompaction(m.Params)
+			}
+			reply(m.ID, res)
 		case "session/new":
 			a.cwd = p.Cwd
 			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
@@ -749,6 +788,13 @@ func acp() {
 			a.cwd = p.Cwd
 			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
 			for _, e := range a.history() {
+				if e.Role == "compaction" {
+					// OpenCode 2 replays a compaction as it reported it.
+					if replayCompaction != nil {
+						replayCompaction(e.Text)
+					}
+					continue
+				}
 				kind := "agent_message_chunk"
 				if e.Role == "user" {
 					kind = "user_message_chunk"
@@ -762,6 +808,17 @@ func acp() {
 			reply(m.ID, map[string]any{})
 		case "session/prompt":
 			pr := promptOf(p.Prompt, oc.messageID())
+			if v2 {
+				a.mu.Lock()
+				running := a.cancel != nil
+				a.mu.Unlock()
+				if running {
+					fail(m.ID, -32603, "Internal error: Session already has an active ACP prompt: "+a.session)
+					continue
+				}
+				go runLoop(pr, []json.RawMessage{m.ID})
+				continue
+			}
 			oc.stored(pr)
 			if ag.on {
 				// agy answers the turn's newest prompt so far end_turn
@@ -778,6 +835,16 @@ func acp() {
 				continue
 			}
 			go runLoop(pr, []json.RawMessage{m.ID})
+		case "_session/steering":
+			if !v2 {
+				fail(m.ID, -32601, "Method not found")
+				continue
+			}
+			if a.addSteer(promptOf(p.Prompt, oc.messageID())) {
+				reply(m.ID, map[string]any{"outcome": "injected"})
+			} else {
+				reply(m.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"})
+			}
 		case "session/cancel":
 			a.cancelTurn()
 		default:
