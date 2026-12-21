@@ -200,13 +200,17 @@ def test_a_spot_host_lost_without_notice_resumes_from_its_live_snapshot(lux, liv
     assert lux.events(run_id, "snapshot.live"), "no snapshot.live event"
     wait_until(lambda: lux.get(run_id).get("snapshotId") == live[-1]["id"], 10, 0.3, "the live snapshot is not the Run's")
 
+    # The first placement's output is only on this host. Save the cursor
+    # while it is still reachable, so only new output can prove recovery.
+    before_loss = wait_until(lambda: lux.records(run_id), 30, 0.5, "no output from the first placement")
+    since = before_loss[-1]["cursor"]
+
     # Gone without a notice: no stop, no exit snapshot. The Run is lost;
     # resumed, it restores the live snapshot on a new instance.
     ec2.kill(inst["id"])
     lux.wait_state(run_id, "lost", timeout=90)
-    since = lux.records(run_id)[-1]["cursor"]
     lux.run("resume", run_id, "--input", "history")
-    wait_until(lambda: "PINEAPPLE" in lux.logs(run_id, "--since", since).upper(), 120, 1,
+    wait_until(lambda: "history: write /workspace/word.txt PINEAPPLE" in lux.logs(run_id, "--since", since), 120, 1,
                "the resumed session did not remember its conversation")
     run = lux.get(run_id)
     assert len(run["placements"]) == 2 and run["placements"][0]["hostName"] != run["placements"][1]["hostName"], run
