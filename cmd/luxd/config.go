@@ -1053,7 +1053,8 @@ func (c config) registryConfig() server.RegistryConfig {
 		out.Grants = append(out.Grants, server.RegistryGrant{Owner: g.Owner, Tenants: slices.Clone(tenants)})
 	}
 	if len(r.Integrations) > 0 {
-		out.Region = r.ECR.Region
+		out.Region, out.IntegrationHost = r.ECR.Region, r.Host
+		out.AccessSource = server.NewECRAccessSource(r.ECR.Region)
 	}
 	for _, name := range slices.Sorted(maps.Keys(r.Integrations)) {
 		out.Integrations = append(out.Integrations, c.serverIntegration(name, r.Integrations[name]))

@@ -578,10 +578,10 @@ func (s *kstate) rule(r []string, p packet, depth int) (string, bool) {
 			if !strings.Contains(list, p.proto) || p.proto == "" {
 				return "", false
 			}
-		case "th":
+		case "th", "tcp":
 			n, _ := strconv.Atoi(r[i+2])
 			i += 2
-			if p.dport != n {
+			if p.dport != n || t == "tcp" && p.proto != "tcp" {
 				return "", false
 			}
 		case "counter":

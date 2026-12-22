@@ -2748,7 +2748,7 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/RegistryAccess"
-          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). Recorded and validated only: no credential reaches the container yet."
+          description: "The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). The Run gets a registry proxy at $LUX_REGISTRY (127.0.0.1:40999) that allows exactly these paths and holds the registry's token; the workload never sees it."
       type: object
     RegistryAccess:
       additionalProperties: false
@@ -3074,7 +3074,7 @@ components:
           type: string
         registryAccess:
           $ref: "#/components/schemas/RunRegistry"
-          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. The Run's registry proxy allows exactly these paths and holds the registry's token; the workload never sees it."
         resize:
           $ref: "#/components/schemas/Resize"
           description: "When it asked to change resources: what it asked for and what the Run has from now on."
@@ -3380,7 +3380,7 @@ components:
           type: string
         registryAccess:
           $ref: "#/components/schemas/RunRegistry"
-          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. The Run's registry proxy allows exactly these paths and holds the registry's token; the workload never sees it."
         resumable:
           description: "Whether POST /v1/runs/{id}/resume without fromSnapshot would be accepted: its state is stopped, lost, failed or succeeded, its resumePolicy is not never, and it is not left with only a refused snapshot report. The same test as GET /v1/runs?resumable=true. As of this answer: a Run being stopped is not resumable until it is stopped."
           type: boolean
@@ -4637,7 +4637,7 @@ components:
           type: string
         registryAccess:
           $ref: "#/components/schemas/RunRegistry"
-          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. Recorded and validated only: no credential reaches the Run yet."
+          description: "The Run's registry grant (spec registry.access) as luxd recorded it: canonical, with the submitting service account and revision. Absent for a Run submitted without one. The Run's registry proxy allows exactly these paths and holds the registry's token; the workload never sees it."
         resumable:
           description: "Whether POST /v1/runs/{id}/resume without fromSnapshot would be accepted: its state is stopped, lost, failed or succeeded, its resumePolicy is not never, and it is not left with only a refused snapshot report. The same test as GET /v1/runs?resumable=true. As of this answer: a Run being stopped is not resumable until it is stopped."
           type: boolean

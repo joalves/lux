@@ -362,7 +362,7 @@ func TestARequeueKeepsTheWait(t *testing.T) {
 		t.Helper()
 		var msg int64
 		systemScan(t, s, `SELECT id FROM host_messages WHERE run_id = $1 AND epoch = $2 AND type = 'assign'`, []any{r1, epoch}, &msg)
-		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseSync(ctx, tx, "h1", msg, r1) }); err != nil {
+		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseUnsupported(ctx, tx, "h1", msg, r1) }); err != nil {
 			t.Fatal(err)
 		}
 	}

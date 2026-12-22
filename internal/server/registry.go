@@ -30,6 +30,10 @@ type RegistryConfig struct {
 	// with registry.access are refused.
 	Region       string
 	Integrations []RegistryIntegration
+	// IntegrationHost is the registry's host for Integrations (Host is ""
+	// without pull grants); AccessSource mints their Runs' tokens.
+	IntegrationHost string
+	AccessSource    RegistryAccessSource
 }
 
 // RegistryIntegration is one [registry.integrations.<name>]: the most a

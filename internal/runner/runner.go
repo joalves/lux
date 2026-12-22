@@ -157,6 +157,7 @@ type Runner struct {
 	// noOCIDefaults warns of that once.
 	shimOCIDefaults bool
 	noOCIDefaults   sync.Once
+	shimRegistry    bool // its --shim serves the registry proxy
 	// mem scales a Run's resources.memory to its container's limit.
 	mem memoryScale
 	// disk scales a Run's resources.disk to the limit it is held to.
@@ -299,6 +300,7 @@ func New(cfg Config, log *slog.Logger) (*Runner, error) {
 	r.shimSyncModes = shimKnowsSyncModes(cfg.Shim)
 	r.shimReclaim = shimKnowsReclaim(cfg.Shim)
 	r.shimOCIDefaults = shimKnowsOCIDefaults(cfg.Shim)
+	r.shimRegistry = shimKnowsRegistry(cfg.Shim)
 	return r, nil
 }
 
@@ -356,8 +358,8 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // capabilities are Hello's: sync modes only with a shim that has them, spot
 // reclamation only with a shim that answers it (this runner enforces it),
-// disk scaling only when it is on. Its disk guard always exempts
-// non-preemptible placements.
+// the registry proxy only with a shim that serves it, disk scaling only
+// when it is on. Its disk guard always exempts non-preemptible placements.
 func (r *Runner) capabilities() []string {
 	caps := []string{proto.CapDiff, proto.CapGitCredentials, proto.CapProvisionalNet, proto.CapNonPreemptible, proto.CapRegistryMinted}
 	if r.shimSyncModes {
@@ -365,6 +367,9 @@ func (r *Runner) capabilities() []string {
 	}
 	if r.shimReclaim {
 		caps = append(caps, proto.CapSpotReclaim)
+	}
+	if r.shimRegistry {
+		caps = append(caps, proto.CapRegistryProxy)
 	}
 	if r.disk.on {
 		caps = append(caps, proto.CapDiskScale)
@@ -443,6 +448,7 @@ func (r *Runner) onWelcome(ctx context.Context, w proto.Welcome) {
 	// past the lease of a placement last renewed before the outage. A
 	// heartbeat still in flight keeps the kick, and the next follows it.
 	r.kickHeartbeat()
+	r.repeatRegistryAsks()
 	want := map[string]int{}
 	for _, l := range w.Live {
 		want[l.RunID] = l.Epoch

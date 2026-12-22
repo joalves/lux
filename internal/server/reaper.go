@@ -37,7 +37,7 @@ const storageReapEvery = time.Minute
 // reapOnce is one reaper tick. lastStorage is when the storage reapers
 // last ran (zero: never); it is moved when they run.
 func (s *Server) reapOnce(ctx context.Context, lastStorage *time.Time) {
-	reapers := []func(context.Context) error{s.reapLeases, s.reapHosts, s.reapTimeouts, s.reapIdle, s.reapExpiry}
+	reapers := []func(context.Context) error{s.reapLeases, s.reapHosts, s.reapTimeouts, s.reapIdle, s.reapExpiry, s.dropRegistryTokens}
 	if time.Since(*lastStorage) >= storageReapEvery {
 		*lastStorage = time.Now()
 		reapers = append(reapers, s.reapSuperseded, s.reapRetention, s.reapTransient)

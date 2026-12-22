@@ -1406,6 +1406,22 @@ func planOnce(t *testing.T, s *Server, pl poolRow) capacityPlan {
 	return plan
 }
 
+// A waiting Run with a registry grant plans one new host, whose runner
+// will have the registry proxy: in an empty pool, and beside an idle host
+// whose runner lacks it.
+func TestCapacityPlanRegistryGrant(t *testing.T) {
+	for _, state := range []string{"terminated", "ready"} {
+		t.Run(state, func(t *testing.T) {
+			s, pl, _ := planningFixture(t, 1)
+			grantRegistry(t, s, "r0")
+			observePlanningHost(t, s, "old", state, proto.Capacity{CPUs: 6, Memory: 60, Disk: 60, Runs: 6}, map[string]string{})
+			if plan := planOnce(t, s, pl); plan.NewHosts != 1 || plan.Unmet != 0 {
+				t.Fatalf("plan %+v, want one new host", plan)
+			}
+		})
+	}
+}
+
 // A queued non-preemptible Run in an on-demand ec2 pool with a known host
 // size and no live host plans one launch: the pool's new host is not spot
 // and runs a lux-runner with CapNonPreemptible. In a preemptible ec2 pool

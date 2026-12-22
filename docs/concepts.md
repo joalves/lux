@@ -734,7 +734,8 @@ sees and how to tune them.
 
 A pool's `placement` says how the scheduler chooses among the hosts a Run
 fits (all of them: pool, tenancy, labels, nested containers, capacity,
-sync modes and, on a shaped pool, the shape):
+sync modes, the registry proxy for a Run with `registry.access` and, on a
+shaped pool, the shape):
 
 - `spread`: the host with the fewest Runs, after affinity (the host
   holding the Run's snapshot, then the image and git mirrors cached, then

@@ -93,6 +93,8 @@ type pendingRun struct {
 	Shape *PoolShape
 	// Pack: its pool places by pack, not spread (packs).
 	Pack bool
+	// Registry: it has a registry grant.
+	Registry bool
 	// An operator's say: the host it must go to, or one it must not.
 	PlaceOn   string
 	AvoidHost string
@@ -143,7 +145,7 @@ func (s *Server) scheduleBatch(ctx context.Context, pos cursorPos) (cursorPos, b
 	var n int
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id, tenant_id, state, spec, snapshot_id, session_id, current_epoch, pending_input, pending_sync, image_resolved,
-				jsonb_array_length(secrets) > 0, coalesce(place_on, ''), coalesce(avoid_host, ''), pool_id, updated_at, updated_at < now() - $3::interval
+				jsonb_array_length(secrets) > 0, coalesce(place_on, ''), coalesce(avoid_host, ''), pool_id, updated_at, updated_at < now() - $3::interval, registry_access IS NOT NULL
 			FROM runs WHERE state IN `+queuedRunStates+` AND NOT terminate_requested
 			  AND (updated_at, id) > ($1, $2)
 			ORDER BY updated_at, id FOR UPDATE SKIP LOCKED LIMIT 20`,
@@ -161,7 +163,7 @@ func (s *Server) scheduleBatch(ctx context.Context, pos cursorPos) (cursorPos, b
 			var it item
 			r := &it.r
 			if err := rows.Scan(&r.ID, &r.TenantID, &r.State, &r.Spec, &r.SnapshotID, &r.SessionID, &r.Epoch, &r.PendingInput, &r.PendingSync,
-				&r.ImageResolved, &r.HasSecrets, &r.PlaceOn, &r.AvoidHost, &r.PoolID, &it.updated, &it.graceful); err != nil {
+				&r.ImageResolved, &r.HasSecrets, &r.PlaceOn, &r.AvoidHost, &r.PoolID, &it.updated, &it.graceful, &r.Registry); err != nil {
 				rows.Close()
 				return err
 			}
@@ -647,6 +649,9 @@ func (s *Server) assign(ctx context.Context, tx pgx.Tx, r pendingRun, h *candida
 	a.CheckpointBytes = s.cfg.CheckpointBytes
 	if a.CheckpointBytes <= 0 {
 		a.CheckpointBytes = proto.DefaultCheckpointBytes
+	}
+	if r.Registry {
+		a.Registry = &proto.AssignRegistry{Host: s.cfg.Registry.IntegrationHost, Region: s.cfg.Registry.Region}
 	}
 	a.CheckpointRefs = map[string]string{}
 	rows, err := tx.Query(ctx, `SELECT repo,refs FROM git_checkpoints WHERE run_id=$1 AND latest AND uploaded`, r.ID)

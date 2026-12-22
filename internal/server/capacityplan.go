@@ -412,7 +412,7 @@ func (s *Server) planCapacity(ctx context.Context, tx pgx.Tx, pl poolRow, idle m
 	virtual := func(id string) *candidateHost {
 		h := &candidateHost{ID: id, TenantID: pl.TenantID, PoolID: pl.ID, Pool: pl.Name, Shared: pl.Shared && pl.TenantID == nil, Retired: pl.Retired, Connected: true,
 			// A new host runs the binaries this luxd serves.
-			Caps: []string{proto.CapSyncModes, proto.CapNonPreemptible}}
+			Caps: []string{proto.CapSyncModes, proto.CapNonPreemptible, proto.CapRegistryProxy}}
 		// Its market is the pool's (ProviderTemplate).
 		if pl.Provider == "ec2" && pl.Preemptible {
 			h.Market = MarketSpot
@@ -596,7 +596,7 @@ func waitingRuns(ctx context.Context, tx pgx.Tx, pl poolRow) ([]pendingRun, map[
 	// and while it waits only state_reason and place_on change, neither of
 	// which touches updated_at.
 	rows, err := tx.Query(ctx, `SELECT id, tenant_id, state, spec, snapshot_id, pending_sync,
-		jsonb_array_length(secrets) > 0, coalesce(place_on, ''), coalesce(avoid_host, ''), pool_id, updated_at
+		jsonb_array_length(secrets) > 0, coalesce(place_on, ''), coalesce(avoid_host, ''), pool_id, updated_at, registry_access IS NOT NULL
 		FROM runs WHERE pool_id = $1 AND state = 'provisioning' AND NOT terminate_requested
 		  AND coalesce(spec->>'spot', 'false') <> 'true'
 		ORDER BY updated_at, id`, pl.ID)
@@ -609,7 +609,7 @@ func waitingRuns(ctx context.Context, tx pgx.Tx, pl poolRow) ([]pendingRun, map[
 	for rows.Next() {
 		var r pendingRun
 		var since time.Time
-		if err := rows.Scan(&r.ID, &r.TenantID, &r.State, &r.Spec, &r.SnapshotID, &r.PendingSync, &r.HasSecrets, &r.PlaceOn, &r.AvoidHost, &r.PoolID, &since); err != nil {
+		if err := rows.Scan(&r.ID, &r.TenantID, &r.State, &r.Spec, &r.SnapshotID, &r.PendingSync, &r.HasSecrets, &r.PlaceOn, &r.AvoidHost, &r.PoolID, &since, &r.Registry); err != nil {
 			return nil, nil, err
 		}
 		r.Shape = pl.Shape

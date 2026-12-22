@@ -805,6 +805,9 @@ func (s *Shim) environment(secrets map[string]string) []string {
 			env[k+"_URL"] = "http://" + ServiceAddr(i)
 		}
 	}
+	if s.registry != nil {
+		env["LUX_REGISTRY"] = s.registryAddr
+	}
 	for k, v := range s.cfg.Env {
 		env[k] = v
 	}

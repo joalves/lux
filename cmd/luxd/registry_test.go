@@ -260,7 +260,7 @@ region = "eu-west-1"
 	if got.Host != "" || got.Source != nil || got.Grants != nil {
 		t.Fatalf("pull credentials on without grants: %+v", got)
 	}
-	if got.Region != "eu-west-1" || len(got.Integrations) != 2 {
+	if got.Region != "eu-west-1" || len(got.Integrations) != 2 || got.IntegrationHost != "123456789012.dkr.ecr.eu-west-1.amazonaws.com" || got.AccessSource == nil {
 		t.Fatalf("integrations %q %+v", got.Region, got.Integrations)
 	}
 
@@ -275,7 +275,8 @@ region = "eu-west-1"
 	want := server.RegistryConfig{Host: "123456789012.dkr.ecr.eu-west-1.amazonaws.com",
 		Grants: []server.RegistryGrant{{Owner: "acme", Tenants: []string{"*"}}, {Owner: "team.b", Tenants: []string{"ten_1", "ten_2"}}},
 		Source: server.NewECRSource(server.ECRConfig{Region: "eu-west-1", PullRoleARN: "arn:aws:iam::123456789012:role/lux-registry-pull"}),
-		Region: "eu-west-1", Integrations: got.Integrations}
+		Region: "eu-west-1", Integrations: got.Integrations,
+		IntegrationHost: "123456789012.dkr.ecr.eu-west-1.amazonaws.com", AccessSource: server.NewECRAccessSource("eu-west-1")}
 	if len(got.Integrations) != 2 || !reflect.DeepEqual(got, want) {
 		t.Fatalf("with grants:\n%+v\nwant\n%+v", got, want)
 	}

@@ -46,7 +46,7 @@ func installRestricted(t *testing.T, f *Firewall, iface string, rules []spec.Egr
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.nft(egressScript(iface, false, r.cidrs)); err != nil {
+	if err := f.nft(egressScript(iface, false, r.cidrs, false)); err != nil {
 		t.Fatal(err)
 	}
 	f.install(context.Background(), iface, r)
@@ -62,7 +62,7 @@ func tcpTo(iface, dst string, port int) packet {
 
 func TestEgressScriptControlPlaneException(t *testing.T) {
 	for _, unrestricted := range []bool{true, false} {
-		lines := strings.Split(strings.TrimSpace(egressScript("lux1", unrestricted, nil)), "\n")
+		lines := strings.Split(strings.TrimSpace(egressScript("lux1", unrestricted, nil, false)), "\n")
 		idx := func(sub string) int {
 			return slices.IndexFunc(lines, func(l string) bool { return strings.Contains(l, sub) })
 		}

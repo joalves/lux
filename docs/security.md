@@ -111,7 +111,9 @@ are in the linked pages.
   privileged containers; nested containers are opt-in and still
   unprivileged ([Concepts](concepts.md)).
 - **Egress** is denied by default per Run, with nftables and a DNS stub;
-  the spec allows hosts ([The RunSpec](runspec.md)).
+  the spec allows hosts ([The RunSpec](runspec.md)). `registry.access`
+  also opens addresses that AWS shares among its customers, where the
+  workload can send data ([Registry access](runspec.md#registry-access)).
 - **Secrets** are never stored: luxd holds their values in memory from the
   submit or resume that supplied them, runners get them over their
   WebSocket, and output is redacted before it is written anywhere
@@ -148,6 +150,19 @@ are in the linked pages.
   ([operations](operations.md#registry-pull-credentials)). A Run's stop or
   input waits (at most 10 seconds) behind its own assignment while that
   waits for a token; another tenant's Runs never wait for it.
+
+- **Tokens of Runs' registry grants** (`registry.access`): luxd assumes the
+  integration's container role under a session policy of exactly the
+  grant's paths, so the token itself can do no more. It lives about 12
+  hours, in the memory of luxd, lux-runner and lux-shim only, and travels
+  in live WebSocket and unix-socket messages that are never stored or
+  logged. luxd sends it only to the host holding the Run's current
+  placement, at that epoch. This rests on the trust between hosts: those
+  registered with tokens of the same tenant, or of the platform, trust one
+  another. The workload never sees the token: lux-shim's proxy checks each
+  request against the grant and adds it on the way out; as with services,
+  the shim is not dumpable. Ending the Run forgets the token but does not
+  revoke it at AWS.
 
 ## Previews
 

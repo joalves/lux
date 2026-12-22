@@ -174,7 +174,7 @@ func newReclaimRig(t *testing.T, held bool, flags ...string) *reclaimRig {
 	}
 	r := &Runner{cfg: Config{DataDir: dir, Shim: "/bin/true"}, log: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		pm: &podman.Podman{Bin: bin}, placements: map[string]*placement{}, egress: egress.Unloaded(),
-		images: newImageUse(dir)}
+		images: newImageUse(dir), control: newSerialQueues()}
 	r.conn = newConn(r)
 	r.conn.polling = true
 	r.uploads = newUploader(r)

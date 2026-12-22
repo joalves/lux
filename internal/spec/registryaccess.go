@@ -10,7 +10,7 @@ import (
 // Registry is a Run's access to the operator's registry, beyond the pull
 // of its own image: the repository paths its integration asks for.
 type Registry struct {
-	Access *RegistryAccess `json:"access,omitempty" yaml:"access,omitempty" doc:"The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). Recorded and validated only: no credential reaches the container yet."`
+	Access *RegistryAccess `json:"access,omitempty" yaml:"access,omitempty" doc:"The repository paths this Run may read and push, relative to its integration's repository prefix. Only a service account with an operator-configured ceiling may set it, and only within that ceiling. Omitted: no registry grant (the Run behaves as before). The Run gets a registry proxy at $LUX_REGISTRY (127.0.0.1:40999) that allows exactly these paths and holds the registry's token; the workload never sees it."`
 }
 
 // RegistryAccess is a list of repository paths per action. Each entry is

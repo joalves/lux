@@ -214,6 +214,10 @@ func (c *conn) dispatch(ctx context.Context, f proto.Frame) {
 	case proto.MsgDiffRequest:
 		// Live, not durable: no ack.
 		go c.r.serveDiff(ctx, f)
+	case proto.MsgRegistryScope:
+		// Live, not durable: no ack. In the Run's control order, off the
+		// read loop: handing it to the shim can block.
+		c.r.control.enqueue(f.RunID, func() { c.r.handleRegistryScope(f) })
 	default:
 		// Durable control message: handle, then ack. Handling must be
 		// idempotent: an unacked message is redelivered on reconnect.

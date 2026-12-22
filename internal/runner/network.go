@@ -12,6 +12,7 @@ import (
 
 	"github.com/marcioapm/lux/internal/egress"
 	"github.com/marcioapm/lux/internal/podman"
+	"github.com/marcioapm/lux/internal/proto"
 	"github.com/marcioapm/lux/internal/spec"
 )
 
@@ -36,6 +37,9 @@ func (p *placement) setupNetwork(ctx context.Context, sp spec.RunSpec) (podman.N
 	}
 	es := &egressState{Interface: net.Interface, Gateway: net.Gateway.String(),
 		Unrestricted: sp.Network.Unrestricted, Rules: sp.Network.Egress}
+	if reg := p.registryProxy(); reg != nil && !es.Unrestricted {
+		es.HTTPS = registryHosts(*reg)
+	}
 	p.mu.Lock()
 	p.state.Egress = es
 	p.mu.Unlock()
@@ -54,7 +58,18 @@ func (p *placement) applyEgress(ctx context.Context, es *egressState) error {
 	}
 	return p.r.egress.Apply(ctx, es.Interface, gw, es.Unrestricted, es.Rules, func(l egress.Lookup) {
 		p.event(ctx, "dns", map[string]any{"name": l.Name, "allowed": l.Allowed, "answers": l.Answers})
-	})
+	}, es.HTTPS...)
+}
+
+// registryHosts are what a Run's registry proxy dials: the registry, and
+// the bucket of its region ECR redirects blob downloads to. None when luxd
+// named no registry (its integrations are gone since the Run's submit).
+func registryHosts(reg proto.AssignRegistry) []string {
+	if reg.Host == "" || reg.Region == "" {
+		return nil
+	}
+	bucket := "prod-" + reg.Region + "-starport-layer-bucket"
+	return []string{reg.Host, bucket + ".s3." + reg.Region + ".amazonaws.com", bucket + ".s3.dualstack." + reg.Region + ".amazonaws.com"}
 }
 
 // blockedForRuns is what no Run may reach on this host, besides the

@@ -13,10 +13,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	"github.com/aws/aws-sdk-go-v2/service/ecr"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
+	"github.com/aws/smithy-go"
 )
 
 const (
@@ -112,40 +114,87 @@ type ecrAPI interface {
 }
 
 func (s *ECRSource) Mint(ctx context.Context, owner string) (RegistryToken, error) {
-	creds, err := s.api.AssumeRole(ctx, &sts.AssumeRoleInput{
+	tok, session, err := mintECR(ctx, s.api, &sts.AssumeRoleInput{
 		RoleArn:         aws.String(s.roleARN),
 		RoleSessionName: aws.String(ecrSessionPrefix + owner),
 		DurationSeconds: aws.Int32(int32(ecrSession / time.Second)),
 		Tags:            []ststypes.Tag{{Key: aws.String(ecrOwnerTag), Value: aws.String(owner)}},
 	})
+	// A token is presumed to last no longer than the session that minted it.
+	if err == nil && session != nil && session.Before(tok.Expires) {
+		tok.Expires = *session
+	}
+	return tok, err
+}
+
+// mintECR assumes in's role and asks ECR for a token with its session.
+// The token's Expires is ECR's own; session is when the session ends.
+func mintECR(ctx context.Context, api ecrAPI, in *sts.AssumeRoleInput) (tok RegistryToken, session *time.Time, err error) {
+	creds, err := api.AssumeRole(ctx, in)
 	if err != nil {
-		return RegistryToken{}, fmt.Errorf("sts:AssumeRole: %w", err)
+		return RegistryToken{}, nil, ecrCallError("sts:AssumeRole", err)
 	}
 	if creds == nil {
-		return RegistryToken{}, errors.New("sts:AssumeRole: no credentials")
+		return RegistryToken{}, nil, errors.New("sts:AssumeRole: no credentials")
 	}
-	d, err := s.api.AuthorizationToken(ctx, creds)
+	d, err := api.AuthorizationToken(ctx, creds)
 	if err != nil {
-		return RegistryToken{}, fmt.Errorf("ecr:GetAuthorizationToken: %w", err)
+		return RegistryToken{}, nil, ecrCallError("ecr:GetAuthorizationToken", err)
 	}
 	if d == nil || d.AuthorizationToken == nil || d.ExpiresAt == nil {
-		return RegistryToken{}, errors.New("ecr:GetAuthorizationToken: no token")
+		return RegistryToken{}, nil, errors.New("ecr:GetAuthorizationToken: no token")
 	}
 	// The errors below never quote the token: it may be a valid one.
 	raw, err := base64.StdEncoding.DecodeString(*d.AuthorizationToken)
 	if err != nil {
-		return RegistryToken{}, errors.New("ecr:GetAuthorizationToken: token is not base64")
+		return RegistryToken{}, nil, errors.New("ecr:GetAuthorizationToken: token is not base64")
 	}
 	user, pass, ok := strings.Cut(string(raw), ":")
 	if !ok || user != "AWS" || pass == "" {
-		return RegistryToken{}, errors.New("ecr:GetAuthorizationToken: token is not AWS:password")
+		return RegistryToken{}, nil, errors.New("ecr:GetAuthorizationToken: token is not AWS:password")
 	}
-	// A token is presumed to last no longer than the session that minted it.
-	expires := *d.ExpiresAt
-	if creds.Expiration != nil && creds.Expiration.Before(expires) {
-		expires = *creds.Expiration
+	return RegistryToken{User: user, Password: pass, Expires: *d.ExpiresAt}, creds.Expiration, nil
+}
+
+// ecrCallError is call's err. The SDK's errors for an answer, or the output
+// of a credential_process, that it could not read quote it, credentials and
+// all, so those are not wrapped.
+func ecrCallError(call string, err error) error {
+	if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
+		return errors.New(call + ": the answer could not be read")
 	}
-	return RegistryToken{User: user, Password: pass, Expires: expires}, nil
+	if pe := (*processcreds.ProviderError)(nil); errors.As(err, &pe) {
+		return errors.New(call + ": luxd's credential_process failed")
+	}
+	return fmt.Errorf("%s: %w", call, err)
+}
+
+const (
+	ecrRunSessionPrefix = "luxd-run-"
+	// ecrRunSession is STS's shortest: the session only fetches the token,
+	// which stays valid for ECR's own expiry after it.
+	ecrRunSession = 15 * time.Minute
+)
+
+// ECRAccessSource sends no session tags: the container role's trust policy
+// allows only sts:AssumeRole.
+type ECRAccessSource struct {
+	api ecrAPI
+}
+
+// NewECRAccessSource uses luxd's default credential chain, loaded on first use.
+func NewECRAccessSource(region string) *ECRAccessSource {
+	return &ECRAccessSource{api: &awsECR{region: region}}
+}
+
+func (s *ECRAccessSource) MintAccess(ctx context.Context, runID, roleARN string, policy []byte) (RegistryToken, error) {
+	tok, _, err := mintECR(ctx, s.api, &sts.AssumeRoleInput{
+		RoleArn:         aws.String(roleARN),
+		RoleSessionName: aws.String(truncate(ecrRunSessionPrefix+runID, 64)),
+		DurationSeconds: aws.Int32(int32(ecrRunSession / time.Second)),
+		Policy:          aws.String(string(policy)),
+	})
+	return tok, err
 }
 
 type awsECR struct {
