@@ -801,9 +801,11 @@ func (s *Server) patchServer(ctx context.Context, in *patchServerInput) (*tenant
 		}
 		var sp spec.RunSpec
 		if v.RunID != nil {
-			if err := tx.QueryRow(ctx, `SELECT spec FROM runs WHERE id = $1`, *v.RunID).Scan(&sp); err != nil {
+			var access *spec.RegistryAccess
+			if err := tx.QueryRow(ctx, `SELECT spec, registry_access FROM runs WHERE id = $1`, *v.RunID).Scan(&sp, &access); err != nil {
 				return err
 			}
+			sp = withGrant(sp, access)
 		}
 		if err := checkServer(sp, sv); err != nil {
 			return err

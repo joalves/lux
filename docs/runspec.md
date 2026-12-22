@@ -746,6 +746,9 @@ registry:
   `registry_policy_too_large`: ask for fewer or broader paths. The full
   name `<repo_prefix>/<path>` must also fit ECR's 256 characters (422
   `invalid_spec`).
+- **Reserved port.** Port 40999 is reserved in a Run with
+  `registry.access` (empty lists included): neither `network.ports` nor a
+  server can use it.
 - **Reading it back.** `GET /v1/runs/{id}`, and each Run in `GET /v1/runs`,
   shows the recorded grant as `registryAccess`: the canonical `read` and `push`, the submitting
   `serviceAccountId` (fixed for the Run's life), and a `revision`, 0 at

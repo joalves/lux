@@ -192,6 +192,8 @@ func (s *RunSpec) ValidateServer(at string, sv Server) []string {
 		errs = append(errs, fmt.Sprintf("%s.port: need 1-65535", at))
 	} else if j := sv.Port - ServiceBasePort; j >= 0 && j < len(s.Workload.Services) && s.Workload.Services[j].Loopback {
 		errs = append(errs, fmt.Sprintf("%s.port: %d is service %q's loopback port", at, sv.Port, s.Workload.Services[j].Name))
+	} else if s.registryProxyPort(sv.Port) {
+		errs = append(errs, fmt.Sprintf("%s.port: %d is the registry proxy's port (registry.access)", at, sv.Port))
 	}
 	if sv.Command != nil && (len(sv.Command) == 0 || sv.Command[0] == "") {
 		errs = append(errs, fmt.Sprintf("%s.command: an empty command (leave it out for a port only)", at))
@@ -264,6 +266,16 @@ type Service struct {
 // ServiceBasePort: a loopback service's port is this plus its index in
 // workload.services, the same on every placement.
 const ServiceBasePort = 41000
+
+// RegistryProxyPort is the registry proxy's loopback port, the same in
+// every Run with registry.access, so image refs are stable.
+const RegistryProxyPort = 40999
+
+// registryProxyPort reports whether port is taken by the registry proxy:
+// only in a Run with registry.access, empty lists included.
+func (s *RunSpec) registryProxyPort(port int) bool {
+	return port == RegistryProxyPort && s.Registry != nil && s.Registry.Access != nil
+}
 
 // ServicePort is the loopback port of the named service, or 0.
 func (s *RunSpec) ServicePort(name string) int {
@@ -938,6 +950,9 @@ func (s *RunSpec) Normalize(d Defaults) error {
 		ports[p.Name] = true
 		if j := p.Port - ServiceBasePort; j >= 0 && j < len(s.Workload.Services) && s.Workload.Services[j].Loopback {
 			fail("network.ports[%d]: %d is service %q's loopback port", i, p.Port, s.Workload.Services[j].Name)
+		}
+		if s.registryProxyPort(p.Port) {
+			fail("network.ports[%d]: %d is the registry proxy's port (registry.access)", i, p.Port)
 		}
 	}
 	servers := map[string]bool{}

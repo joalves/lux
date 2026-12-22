@@ -229,3 +229,53 @@ func postJSONHeader(t *testing.T, s *Server, key, path string, body []byte, head
 	_ = json.Unmarshal(w.Body.Bytes(), &out)
 	return w.Code, out
 }
+
+// The stored spec has no registry.access, so every way to change a live
+// Run's servers must consult the recorded grant.
+func TestRegistryProxyPortLiveServers(t *testing.T) {
+	s, keys := registryAccessFixture(t, true)
+	key := keys["k_gha"]
+	for name, c := range map[string]struct {
+		body    []byte
+		refused bool
+	}{
+		"set":         {registryRun(`{"read": ["widgets/app"], "push": []}`), true},
+		"empty lists": {registryRun(`{"read": [], "push": []}`), true},
+		"absent":      {minimalRun, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, out := postJSON(t, s, key, "/v1/runs", c.body)
+			if code != http.StatusCreated {
+				t.Fatalf("submit: %d %v", code, out)
+			}
+			run := out["id"].(string)
+			create := func(path string, body map[string]any) string {
+				t.Helper()
+				w := apiCall(t, s, key, http.MethodPost, path, body)
+				var sv struct{ ID string }
+				if err := json.Unmarshal(w.Body.Bytes(), &sv); err != nil || w.Code != http.StatusCreated {
+					t.Fatalf("POST %s: %d %s", path, w.Code, w.Body)
+				}
+				return sv.ID
+			}
+			create("/v1/runs/"+run+"/servers", map[string]any{"name": "put", "port": 3000})
+			patch := create("/v1/runs/"+run+"/servers", map[string]any{"name": "patch", "port": 3001})
+			free := create("/v1/servers", map[string]any{"name": "free", "port": spec.RegistryProxyPort, "lifetime": "owner"})
+			for _, r := range []struct {
+				method, path string
+				body         map[string]any
+			}{
+				{http.MethodPost, "/v1/runs/" + run + "/servers", map[string]any{"name": "add", "port": spec.RegistryProxyPort}},
+				{http.MethodPut, "/v1/runs/" + run + "/servers/put", map[string]any{"port": spec.RegistryProxyPort}},
+				{http.MethodPatch, "/v1/servers/" + patch, map[string]any{"port": spec.RegistryProxyPort}},
+				{http.MethodPost, "/v1/servers", map[string]any{"name": "new", "port": spec.RegistryProxyPort, "runId": run, "lifetime": "owner"}},
+				{http.MethodPost, "/v1/servers/" + free + "/attach", map[string]any{"runId": run}},
+			} {
+				w := apiCall(t, s, key, r.method, r.path, r.body)
+				if refused := w.Code == http.StatusUnprocessableEntity && strings.Contains(w.Body.String(), "registry proxy's port"); refused != c.refused || (!refused && w.Code >= 300) {
+					t.Errorf("%s %s: %d %s", r.method, r.path, w.Code, w.Body)
+				}
+			}
+		})
+	}
+}

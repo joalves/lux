@@ -53,6 +53,10 @@ const (
 	// and epoch-fenced like input. The runner keeps the newest (by Rev)
 	// and reconciles to it.
 	MsgServers = "servers"
+	// MsgRegistryScope is a placement's RegistryScope. It carries a live
+	// credential: unlike MsgServers it is never queued durably, stored in
+	// the database or written to a file by the runner.
+	MsgRegistryScope = "registry.scope"
 	// MsgSync moves a running placement's checkouts to new commits.
 	MsgSync    = "sync"
 	MsgAck     = "ack" // luxd acking a runner report (reply)

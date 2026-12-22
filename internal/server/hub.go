@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -838,6 +839,9 @@ func enqueue(ctx context.Context, tx pgx.Tx, hostID, runID string, epoch int, ty
 
 // enqueueID is enqueue, returning the message's id.
 func enqueueID(ctx context.Context, tx pgx.Tx, hostID, runID string, epoch int, typ string, payload any) (int64, error) {
+	if typ == proto.MsgRegistryScope {
+		return 0, fmt.Errorf("%s carries a live credential: never queued durably", typ)
+	}
 	var id int64
 	err := tx.QueryRow(ctx, `INSERT INTO host_messages (host_id, run_id, epoch, type, payload)
 		VALUES ($1, nullif($2, ''), nullif($3, 0), $4, $5) RETURNING id`, hostID, runID, epoch, typ, proto.Marshal(payload)).Scan(&id)
