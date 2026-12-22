@@ -342,17 +342,17 @@ func (a *ACP) resolvable(name string) bool {
 // anything the probe left holding it), and a watchdog kills a probe that
 // has not answered in versionProbeSecs: then the flags are kept too. The
 // watchdog is stopped and waited for before the exec; its sleep is killed
-// too, except that under dash a fork→exec race can leave it running until
-// it times out (harmless). Without sleep there is no bound. A stop inside
-// the probe window leaves the temp file behind: a later start with the
-// same pid then keeps the 1.x flags. sh then execs the agent: the same
-// process, user, environment and cgroup. The adapter learns which it got
-// from initialize (agentInfo.version).
+// with KILL, since a TERM between its fork and exec can be lost to the
+// shell's own handler. Without sleep there is no bound. A stop inside the
+// probe window leaves the temp file behind: a later start with the same
+// pid then keeps the 1.x flags. sh then execs the agent: the same process,
+// user, environment and cgroup. The adapter learns which it got from
+// initialize (agentInfo.version).
 func versionSwitch(argv []string, port int) []string {
 	script := `v= f=${TMPDIR:-/tmp}/lux-opencode-version.$$; ` +
 		`if (umask 077; set -C; : >"$f") 2>/dev/null; then ` +
 		`"$@" --version >"$f" 2>/dev/null </dev/null & p=$!; ` +
-		`(trap 'kill $! 2>/dev/null; exit 0' TERM; sleep ` + strconv.Itoa(versionProbeSecs) + ` & wait $! && kill -9 $p 2>/dev/null) >/dev/null 2>&1 </dev/null & w=$!; ` +
+		`(trap 'kill -9 $! 2>/dev/null; exit 0' TERM; sleep ` + strconv.Itoa(versionProbeSecs) + ` & wait $! && kill -9 $p 2>/dev/null) >/dev/null 2>&1 </dev/null & w=$!; ` +
 		`wait $p 2>/dev/null; kill $w 2>/dev/null; wait $w 2>/dev/null; ` +
 		`read -r v <"$f"; rm -f "$f"; fi; ` +
 		`v=${v#opencode }; v=${v#v}; ` +
