@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -275,6 +276,29 @@ func dialRegistry(t *testing.T, addr string) net.Conn {
 	}
 	c.SetDeadline(time.Now().Add(20 * time.Second))
 	return c
+}
+
+// reservedAddr is a loopback address to listen on that no other process is
+// given: a socket stays bound to it but never listens, and with
+// SO_REUSEADDR on both, as Go sets it, a listener may still bind it.
+func reservedAddr(t *testing.T) string {
+	t.Helper()
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { syscall.Close(fd) })
+	if err := syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_REUSEADDR, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Bind(fd, &syscall.SockaddrInet4{Addr: [4]byte{127, 0, 0, 1}}); err != nil {
+		t.Fatal(err)
+	}
+	sa, err := syscall.Getsockname(fd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("127.0.0.1:%d", sa.(*syscall.SockaddrInet4).Port)
 }
 
 func (f *registryFakes) nothingForwarded(what string) {
@@ -1459,11 +1483,11 @@ func TestRegistryProxyEarlyAnswerCloses(t *testing.T) {
 
 func TestRegistryProxyListen(t *testing.T) {
 	f := newRegistryFakes(t)
-	probe, err := net.Listen("tcp", "127.0.0.1:0")
+	addr := reservedAddr(t)
+	probe, err := net.Listen("tcp", addr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	addr := probe.Addr().String()
 	dir, err := os.MkdirTemp("", "reg") // a socket path must be short
 	if err != nil {
 		t.Fatal(err)

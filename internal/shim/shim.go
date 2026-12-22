@@ -101,6 +101,38 @@ type Shim struct {
 	workCgroup *os.File
 	// oomStop ends the OOM-kill watcher after a last poll (startOOMWatch).
 	oomStop func()
+	// runDir holds the runner's socket, the output and the exit record:
+	// proto.ShimRunDir, but in tests.
+	runDir string
+	// registry is the registry proxy; nil without cfg.RegistryProxy. It
+	// listens on registryAddr and registrySocket (startRegistry).
+	registry                     *registryProxy
+	registryAddr, registrySocket string
+}
+
+func newShim(cfg proto.ShimConfig) *Shim {
+	s := &Shim{
+		cfg:       cfg,
+		red:       NewRedactor(nil),
+		startCh:   make(chan proto.ShimMsg, 1),
+		syncCh:    make(chan *proto.SyncArgs, 1),
+		delivered: map[string]bool{},
+		streams:   map[int]chan syscall.WaitStatus{},
+		groups:    map[int]bool{},
+		exitCh:    make(chan syscall.WaitStatus, 1),
+		initCh:    make(chan syscall.WaitStatus, 1),
+		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
+		runDir:    proto.ShimRunDir,
+
+		registryAddr: fmt.Sprintf("127.0.0.1:%d", spec.RegistryProxyPort),
+		// No service's socket: a service's name cannot start with a dot.
+		registrySocket: filepath.Join(proto.ShimServicesDir, ".registry.sock"),
+	}
+	if cfg.RegistryProxy {
+		s.registry = newRegistryProxy(s.red)
+		s.registry.onUnauthorized = s.registryRefused
+	}
+	return s
 }
 
 // Main is the shim's entry point. It returns the process exit code.
@@ -122,23 +154,11 @@ func Main() int {
 		fmt.Fprintln(os.Stderr, "lux-shim: PR_SET_DUMPABLE:", err)
 		return 125
 	}
-	s := &Shim{
-		cfg:       cfg,
-		red:       NewRedactor(nil),
-		startCh:   make(chan proto.ShimMsg, 1),
-		syncCh:    make(chan *proto.SyncArgs, 1),
-		delivered: map[string]bool{},
-		streams:   map[int]chan syscall.WaitStatus{},
-		groups:    map[int]bool{},
-		exitCh:    make(chan syscall.WaitStatus, 1),
-		initCh:    make(chan syscall.WaitStatus, 1),
-		srv:       servers{procs: map[string]*serverProc{}, started: map[string]int64{}, stopping: map[string]*serverProc{}},
-	}
-	return s.run()
+	return newShim(cfg).run()
 }
 
 func (s *Shim) run() int {
-	out, err := OpenOutput(filepath.Join(proto.ShimRunDir, proto.OutputFile(s.cfg.Epoch)), s.red)
+	out, err := OpenOutput(filepath.Join(s.runDir, proto.OutputFile(s.cfg.Epoch)), s.red)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "lux-shim: output:", err)
 		return 125
@@ -184,11 +204,16 @@ func (s *Shim) run() int {
 	s.resolveGroups(user)
 	s.user = user // only this goroutine reads it before env is published
 	env := s.environment(start.Secrets)
+	// Before env is published: from then on an exec could take the port.
+	registryErr := s.startRegistry()
 	// Exec reads s.env, under the lock, as its sign that the workload's
 	// user and environment are ready.
 	s.mu.Lock()
 	s.env = env
 	s.mu.Unlock()
+	if registryErr != nil {
+		return s.fail("start-failed", registryErr.Error())
+	}
 	s.prepareVolumes()
 	if err := s.startPublish(); err != nil {
 		s.out.Event(proto.EvWarning, map[string]any{"message": "lux-shim publish: " + err.Error()})
@@ -323,11 +348,11 @@ func (s *Shim) finish(info proto.ExitInfo) int {
 	info.LastSeq = s.out.Seq()
 	info.MemoryOOM = s.placementMemoryOOM(cgroupRoot)
 	b, _ := json.Marshal(info)
-	path := filepath.Join(proto.ShimRunDir, proto.ExitFile(s.cfg.Epoch))
+	path := filepath.Join(s.runDir, proto.ExitFile(s.cfg.Epoch))
 	_ = os.WriteFile(path+".tmp", b, 0o644)
 	_ = os.Rename(path+".tmp", path)
-	os.Remove(proto.ShimSocket)
-	os.Remove(proto.ShimPublishSocket)
+	os.Remove(s.socket())
+	os.Remove(filepath.Join(s.runDir, filepath.Base(proto.ShimPublishSocket)))
 	return info.ExitCode
 }
 
@@ -413,15 +438,18 @@ func (s *Shim) killGroup(pgid int, sig syscall.Signal) {
 	}
 }
 
+// socket is where the runner connects: proto.ShimSocket.
+func (s *Shim) socket() string { return filepath.Join(s.runDir, filepath.Base(proto.ShimSocket)) }
+
 func (s *Shim) listen() (net.Listener, error) {
-	os.Remove(proto.ShimSocket)
-	ln, err := net.Listen("unix", proto.ShimSocket)
+	os.Remove(s.socket())
+	ln, err := net.Listen("unix", s.socket())
 	if err != nil {
 		return nil, err
 	}
 	// Only root in the container (the shim, and the runner through the
 	// idmapped mount) may connect; the workload runs as another user.
-	_ = os.Chmod(proto.ShimSocket, 0o600)
+	_ = os.Chmod(s.socket(), 0o600)
 	return ln, nil
 }
 
@@ -484,6 +512,10 @@ func (s *Shim) handleConn(c net.Conn) {
 			select {
 			case s.syncCh <- m.Sync:
 			default:
+			}
+		case proto.ShimRegistry:
+			if err := s.setRegistryScope(m.Registry); err != nil {
+				reply.OK, reply.Error = false, err.Error()
 			}
 		case proto.ShimStream:
 			// The connection is the stream's from now on.
@@ -608,7 +640,7 @@ func (s *Shim) stop(reason string, shorter time.Duration) {
 // Capabilities prints the shim features the runner probes for
 // (proto.ShimCapabilitiesCmd).
 func Capabilities(w io.Writer) int {
-	if err := json.NewEncoder(w).Encode([]string{proto.ShimCapReclaim, proto.ShimCapOCIDefaults}); err != nil {
+	if err := json.NewEncoder(w).Encode([]string{proto.ShimCapReclaim, proto.ShimCapOCIDefaults, proto.ShimCapRegistry}); err != nil {
 		return 1
 	}
 	return 0

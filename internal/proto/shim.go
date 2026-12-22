@@ -49,6 +49,9 @@ const (
 	// ShimCapOCIDefaults: the shim has ShimOCIDefaultsCmd, so the runner
 	// may register it as delegated nested Runs' precreate hook.
 	ShimCapOCIDefaults = "oci-defaults-v1"
+	// ShimCapRegistry: the shim knows ShimConfig.RegistryProxy and
+	// ShimRegistry, and writes EvRegistry.
+	ShimCapRegistry = "registry-v1"
 )
 
 // ShimOCIDefaultsCmd is `lux-shim oci-defaults MEMORY CPU_QUOTA CPU_PERIOD`,
@@ -122,6 +125,10 @@ type ShimConfig struct {
 	// (sandbox.cgroupDelegation; docs/podman.md#limits-of-nested-containers).
 	// A shim that cannot falls back to one cgroup and says so once.
 	DelegateCgroup bool `json:"delegateCgroup,omitempty"`
+	// RegistryProxy: the Run has registry.access, so the shim serves the
+	// registry proxy. Its scope, which has a token, comes only in a
+	// ShimRegistry message.
+	RegistryProxy bool `json:"registryProxy,omitempty"`
 }
 
 // AgentResume distinguishes continuing an existing agent session from restoring
@@ -212,6 +219,7 @@ const (
 	// (nil: no retry).
 	ShimSync = "sync"
 	// ShimRegistry gives the registry proxy its scope: Registry holds it.
+	// An error reply means the scope in force, if any, is unchanged.
 	ShimRegistry = "registry"
 )
 
@@ -324,6 +332,10 @@ const (
 	// naming the server: {"phase": "start"|"exit", "gen", "pid"?,
 	// "exitCode"?, "error"?}.
 	EvServer = "lux.server"
+	// EvRegistry: the registry refused the token of the scope with this
+	// revision: {"phase": "refused", "revision"}. At most once per
+	// ShimRegistry accepted, so again if a renewed token is refused too.
+	EvRegistry = "lux.registry"
 )
 
 // MaxCompactionSummary caps lux.compacted's summary, in bytes.

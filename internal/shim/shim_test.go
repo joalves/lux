@@ -666,3 +666,10 @@ func TestOutputSecondWriterKeepsItsOwnLine(t *testing.T) {
 		t.Fatalf("got %q", lines)
 	}
 }
+
+func TestCapabilities(t *testing.T) {
+	var out strings.Builder
+	if code := Capabilities(&out); code != 0 || out.String() != `["reclaim-v1","oci-defaults-v1","registry-v1"]`+"\n" {
+		t.Errorf("%d %s", code, out.String())
+	}
+}

@@ -37,25 +37,28 @@ var (
 	registryRegionRe = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 )
 
-// prepare checks s and returns the copy the proxy keeps. Errors never
-// contain the token.
+// prepare checks s and returns the copy the proxy keeps. Its errors name
+// the field and never quote a value: any field could hold the token by
+// mistake.
 func (s registryScope) prepare() (*registryScope, error) {
 	if !registryHostRe.MatchString(s.host) {
-		return nil, fmt.Errorf("registry host %q", s.host)
+		return nil, errors.New("registry host is not valid")
 	}
 	if !registryRegionRe.MatchString(s.region) {
-		return nil, fmt.Errorf("registry region %q", s.region)
+		return nil, errors.New("registry region is not valid")
 	}
-	if p := spec.RegistryRepoPrefixProblem(s.repoPrefix); p != "" {
-		return nil, fmt.Errorf("registry prefix %q: %s", s.repoPrefix, p)
+	if spec.RegistryRepoPrefixProblem(s.repoPrefix) != "" {
+		return nil, errors.New("registry prefix is not valid")
 	}
 	if s.token == "" && !s.empty() {
 		return nil, errors.New("registry token is empty")
 	}
-	for _, e := range slices.Concat(s.read, s.push) {
-		if p := spec.RegistryPathProblem(e); p != "" {
-			return nil, fmt.Errorf("registry path %q: %s", e, p)
-		}
+	bad := func(e string) bool { return spec.RegistryPathProblem(e) != "" }
+	if i := slices.IndexFunc(s.read, bad); i >= 0 {
+		return nil, fmt.Errorf("registry read[%d] is not valid", i)
+	}
+	if i := slices.IndexFunc(s.push, bad); i >= 0 {
+		return nil, fmt.Errorf("registry push[%d] is not valid", i)
 	}
 	s.read = append([]string{}, s.read...)
 	s.push = append([]string{}, s.push...)

@@ -192,16 +192,18 @@ func TestRegistryScopePrepare(t *testing.T) {
 		"region":                func(s *registryScope) { s.region = "" },
 		"prefix":                func(s *registryScope) { s.repoPrefix = "org/*" },
 		"token":                 func(s *registryScope) { s.token = "" },
-		"token, read only":      func(s *registryScope) { s.token, s.push = "", nil },
-		"token, push only":      func(s *registryScope) { s.token, s.read = "", nil },
+		"token read only":       func(s *registryScope) { s.token, s.push = "", nil },
+		"token push only":       func(s *registryScope) { s.token, s.read = "", nil },
 		"host without access":   func(s *registryScope) { *s = revokedRegistryScope(); s.host = "" },
 		"region without access": func(s *registryScope) { *s = revokedRegistryScope(); s.region = "" },
 		"prefix without access": func(s *registryScope) { *s = revokedRegistryScope(); s.repoPrefix = "" },
-		"path":                  func(s *registryScope) { s.push = []string{"Team"} },
+		"read":                  func(s *registryScope) { s.read = []string{"Team"} },
+		"push":                  func(s *registryScope) { s.push = []string{"Team"} },
 	} {
 		s := testRegistryScope()
 		change(&s)
-		if _, err := s.prepare(); err == nil || strings.Contains(err.Error(), testRegistryToken) {
+		field := strings.Fields(what)[0]
+		if _, err := s.prepare(); err == nil || !strings.HasPrefix(err.Error(), "registry "+field) || strings.Contains(err.Error(), testRegistryToken) {
 			t.Errorf("bad %s: %v", what, err)
 		}
 	}
