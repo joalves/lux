@@ -1,10 +1,15 @@
 # Agent CLI protocol facts
 
-Verified 2026-09-22 against: `claude` 2.1.280 (Claude Code), `codex` codex-cli 0.155.1,
-`opencode` 1.18.31. Each fact is tagged **(verified by running)** — confirmed by driving
-the real CLI's stdio protocol from a script — or **(from docs/source)** — confirmed by
-reading vendor docs, `--help`, npm package contents, or the published JSON Schema, without
-a live model call.
+Verified 2026-12-19 against claude 2.1.353, codex 0.179.0, opencode 1.19.6 (native
+linux-arm64 binaries, through an LLM gateway: `claude-haiku-4-5`, `gpt-5.6-luna`,
+`claude-haiku-4-5` via a custom `@ai-sdk/anthropic` provider). First verified 2026-09-22
+against `claude` 2.1.280, `codex` 0.155.1, `opencode` 1.18.31; OpenCode 2.x (§3b)
+2026-12-19 against 2.6.4; §7 on 2026-12-19 against agy 1.6.1 (the Antigravity CLI).
+Facts that differ between those versions and the current ones say so in place, and the
+older behaviour is kept where lux still handles it. Each fact is tagged **(verified by
+running)** — confirmed by driving the real CLI's stdio protocol from a script — or
+**(from docs/source)** — confirmed by reading vendor docs, `--help`, npm package
+contents, or the published JSON Schema, without a live model call.
 
 All JSON below is real captured output (trimmed/pretty-printed for readability), not
 hand-written examples, unless noted otherwise.
@@ -19,7 +24,11 @@ hand-written examples, unless noted otherwise.
 - Stdin is newline-delimited JSON. A turn is started by writing one line:
   `{"type":"user","message":{"role":"user","content":[{"type":"text","text":"..."}]}}`.
   (verified by running)
-- First stdout event is always `system`/`init`, one line, containing (among other things)
+- **2.1.353:** the first prompt's `command_lifecycle` `queued`/`started` frames come
+  *before* `system`/`init`, and every later turn starts with another `system`/`init`
+  (same `session_id`). lux learns lifecycle support from whichever comes first and
+  ignores repeated inits. (verified by running, 2.1.353, 20/20)
+- First stdout event (up to 2.1.280) is `system`/`init`, one line, containing (among other things)
   `session_id`, `cwd`, `model`, `apiKeySource`, `claude_code_version`, a `memory_paths.auto`
   path, and a `capabilities` array for feature detection:
   ```json
@@ -39,13 +48,15 @@ hand-written examples, unless noted otherwise.
    "total_cost_usd":0.11,"duration_ms":1739,"terminal_reason":"completed"}
   ```
   `terminal_reason` is the reliable turn-end discriminator: `"completed"` on success,
-  `"aborted_streaming"` on SIGINT/interrupt. (verified by running)
+  `"aborted_streaming"` on SIGINT/interrupt while the model streams; on 2.1.353 an
+  interrupt or SIGINT during a tool gives `subtype: "error_during_execution"`,
+  `terminal_reason: "aborted_tools"`. (verified by running, 2.1.280 and 2.1.353 3/3)
 - **Transcript path convention**: `~/.claude/projects/<cwd with every "/" replaced by
   "-">/<session-id>.jsonl`. Confirmed both by listing the filesystem and by reading
   `system.init.memory_paths.auto` (same directory, `/memory/` suffix). (verified by running)
 - **A second `user` line during a turn** does not error and is not dropped. Where it is
   read depends on what follows (verified by running, 2026-09-30, 2.1.280, 3/3 each; also
-  2.1.285 and 2.1.207):
+  2.1.285 and 2.1.207; unchanged on 2.1.353, 3/3 each):
   - **A tool boundary follows** (the line arrives while a tool runs, or while the model
     streams a step that ends in a tool call): the line is folded into the running turn
     and read at the model's next step, right after the tool result. The running tool is
@@ -81,12 +92,20 @@ hand-written examples, unless noted otherwise.
   `"terminal_reason":"aborted_streaming"`. `still_queued` reports request_ids of any
   queued-but-not-yet-started turns that were cancelled by the interrupt (matches the
   `interrupt_cancel_queued_v1` capability). (verified by running)
-- **SIGINT** on the `claude -p` process cleanly aborts the in-flight turn: exit code 130,
+  - **2.1.353 (changed):** a line queued behind the interrupted turn is no longer
+    cancelled. `still_queued` lists its uuid, the turn ends (`aborted_tools`), the
+    interrupted prompt gets `cancelled`, and the queued line gets `started` within a
+    millisecond and runs as the next turn (verified by running, 2.1.353, 3/3; capture
+    `internal/adapter/testdata/claude-2.1.353-interrupt.jsonl`). lux writes a line again
+    only on `cancelled`/`discarded`, which older versions send, so both behave: the
+    steer is consumed once, in the next turn.
+- **SIGINT** on the `claude -p` process cleanly aborts the in-flight turn: exit code 130
+  (2.1.280; **0** on 2.1.353),
   a partial assistant message (`"aborted":true`), and a final `result` event with
   `terminal_reason":"aborted_streaming"` — i.e. SIGINT produces the same terminal shape as
   a control-plane interrupt, just via a signal instead of a stdin message. (verified by
   running)
-- **SIGTERM kills the process outright**: exit code 143, and the transcript/stdout stream
+- **SIGTERM kills the process outright** (unchanged on 2.1.353): exit code 143, and the transcript/stdout stream
   ends after `system/init` with **no** `result` event and no recorded completion for the
   in-progress turn — i.e. SIGTERM does not give Claude Code a chance to flush a clean
   "aborted" turn. This confirms the design guidance: **send SIGINT, not SIGTERM,
@@ -101,7 +120,10 @@ hand-written examples, unless noted otherwise.
   resume succeeded from an unrelated directory; the resumed session kept its original
   `cwd` value from the transcript rather than the process's actual working directory.
   (verified by running)
-- **Compaction** (verified by running, 2026-10-10, 2.1.207, `claude-haiku-4.5`): a
+- **Compaction** (verified by running, 2026-10-10, 2.1.207, `claude-haiku-4.5`; again
+  2026-12-19 on 2.1.353, same shape, now framed by `system` `status` lines
+  `{"status":"compacting"}` / `{"status":null,"compact_result":"success"}` and preceded by a
+  `system`/`init`): a
   `/compact` user line (stream-json; 3 times) writes, in order:
   ```json
   {"type":"system","subtype":"compact_boundary","session_id":"4238a343-…","uuid":"277fedcf-…",
@@ -187,6 +209,16 @@ hand-written examples, unless noted otherwise.
     1/1 on 0.159.2); on 0.144.1 it came at admission, while the tool still ran.
     `initialize`'s `userAgent` is `<client name>/<codex version> (…)`. (verified by
     running)
+  - **From 0.163 (changed; verified by running on 0.163.0, 0.167.0, 0.173.0, 0.179.0;
+    0.160.0 and 0.155.1 still the old way):** a steer sent while a shell command runs is
+    read at once. The shell tool runs inside code mode's `exec`; new input makes the
+    cell yield ("Script running with cell ID 1"), the steer becomes the model's next
+    input, and its `userMessage` `item/started` comes 4–6 ms after the `turn/steer`
+    result while the command still runs (9/9 on 0.179.0). The model then usually waits
+    for the command, but may first run the steer's own tool (1 of 2 runs). The item is
+    still the moment the model has the steer, so it stays lux's receipt. Codex's
+    `features.instant_interrupt=false` restores the old order (1/1); lux does not set it.
+    Capture: `internal/adapter/testdata/codex-0.179.0-steer-mid-tool.jsonl`.
   - Errors (`-32600`, 0.155.1 and 0.159.2): `"no active turn to steer"` when no turn
     runs; ``"expected active turn id `X` but found `Y`"`` when another does. A steer
     accepted into a turn that is then interrupted is never emitted as an item: it is
@@ -194,7 +226,22 @@ hand-written examples, unless noted otherwise.
 - **`turn/interrupt`**: `{"method":"turn/interrupt","params":{"threadId":...,"turnId":...}}`
   against an in-progress turn produces a final turn state of `"status":"interrupted"`,
   distinct from `"completed"` — a clean signal for the adapter to classify the turn
-  outcome. (verified by running)
+  outcome. (verified by running; 0.179.0 3/3.) `TurnStatus` also has `"failed"` (with
+  `turn.error.message`), e.g. when the provider refuses the model.
+- **Stop** (interrupt, then close stdin) on 0.179.0: `app-server` exits 0 at once; the
+  rollout already exists (written from the turn's start) and a new process's
+  `thread/resume` finds the turn `interrupted`. (verified by running, 1/1)
+- **Server requests (approvals)**: `codex app-server generate-json-schema` (0.155.1 and
+  0.179.0) lists `item/commandExecution/requestApproval`, `item/fileChange/requestApproval`
+  (decision `accept` | `acceptForSession` | `decline` | `cancel`, or an amendment object),
+  `item/permissions/requestApproval` (`{permissions, scope}`), the legacy
+  `execCommandApproval`/`applyPatchApproval` (decision `approved` | `denied` | …), and
+  requests no unattended client can answer (`item/tool/requestUserInput`,
+  `mcpServer/elicitation/request`, `item/tool/call`, …). With `approval_policy=on-request`
+  a sandboxed command asks `item/commandExecution/requestApproval`; answering
+  `{"decision":"approved"}` is taken as a rejection ("The permission request was
+  rejected"), `{"decision":"accept"}` runs it. (verified by running, 0.155.1 and 0.179.0,
+  1/1 each.) `approval_policy="untrusted"` is refused at startup on 0.179.0.
 - **Cross-process resume**: calling `turn/start` in a *new* `app-server` process using a
   `threadId` created by a *previous* process instance fails —
   `{"error":{"code":-32600,"message":"thread not found: <id>"}}`. The correct sequence is
@@ -257,7 +304,7 @@ hand-written examples, unless noted otherwise.
 
 ---
 
-## 3. OpenCode `acp` (`opencode acp`)
+## 3. OpenCode 1.x `acp` (`opencode acp`)
 
 OpenCode's `acp` subcommand implements the Agent Client Protocol (ACP) — see §4 for the
 protocol-level facts, which are largely delegated to there. This section covers
@@ -371,11 +418,140 @@ OpenCode-specific behavior.
   `session.compacted`, reported with a warning and no record), its text parts and the
   trigger from its parent's compaction part, and reports `lux.compacted`. Sample:
   `internal/adapter/testdata/opencode-1.18.35-compaction.json`.
-- `session/cancel` while a turn is genuinely in-progress was not cleanly isolated in
-  testing (timing meant both test prompts had completed before cancel was sent) — its
-  effect on OpenCode specifically is documented for ACP generally (see §4) but not
-  independently re-verified by running against OpenCode. Treat as (from docs/source) for
-  OpenCode in particular.
+- `session/cancel` during a running tool (verified by running, 1.19.6, 2/2): the
+  `session/prompt` resolves `stopReason: "cancelled"` (usage all 0), the step's
+  assistant message gets `MessageAbortedError`, the bus says `session.status` `idle` and
+  `session.idle`; a steer stored through `prompt_async` just before is kept in the
+  session and never answered.
+- **1.19.6 re-check** (verified by running, 2026-12-19): `initialize`, `session/new`,
+  `prompt_async` (stored under lux's id; the first assistant `message.updated` with that
+  `parentID` comes with the running tool's `completed`, 3/3), `session/load` from a fresh
+  HOME, images over ACP and `prompt_async`, `/compact` and `session.compacted`, child
+  sessions (`session.created` with `parentID`, the `task` part's `metadata.sessionId`,
+  now beside `parentSessionId`) are unchanged. `/compact` is no longer listed in
+  `available_commands_update` but still compacts. New bus events lux ignores:
+  `catalog.updated`, `integration.updated`, `plugin.added`, `reference.updated`.
+  `GET /doc` (OpenAPI) still has every path lux uses.
+
+## 3b. OpenCode 2.x `acp` (`opencode acp`, 2.6.4)
+
+Verified 2026-12-19 against OpenCode **2.6.4** (npm `@opencode/cli-linux-arm64@2.6.4`,
+native binary), model `claude-haiku-4-5` through a custom provider, isolated `HOME`; the
+source read at github.com/anomalyco/opencode tag `v2.6.4` (`packages/cli/src/acp/`). "N/N":
+runs that showed it / runs made. Re-runnable probe: `tests/agent-probes/opencode_acp.py`.
+Captures: `internal/adapter/testdata/opencode-2.6.4-{steer,compaction,cancel}.ndjson`.
+
+- **Command line.** `opencode acp` takes only `--login`; `--port`/`--hostname` (1.x's)
+  and the root `--auto`/`--standalone` are refused: `Unrecognized flag: --port in command
+  opencode acp`, exit 1. (verified by running, 2.6.4, 4/4) `opencode --version` prints
+  `opencode v2.6.4` (1.x: `1.19.6`) without reading stdin; also as `opencode acp
+  --version`. (verified by running, 2.6.4 and 1.19.6)
+  On the 1.x versions in production: `opencode acp --version </dev/null` prints
+  `1.18.27` / `1.18.32` and exits 0 in ~0.65 s; `initialize` with lux's 2.x-era client
+  capabilities (`session.compaction`, `_meta["opencode/child-session-updates"]`) succeeds,
+  the unknown keys ignored (`agentInfo.version` `1.18.27` / `1.18.32`, no `_meta`
+  steering); lux's built command (`/bin/sh -c '<version switch>' opencode <bin> acp`)
+  execs `<bin> acp --port P --hostname 127.0.0.1` in place (the sh's pid, nothing else
+  left in its process group), the adapter stays in 1.x mode, its server answers lux, and
+  `session/new` returns a session ~2.6 s after the start. (verified by running, npm
+  `opencode-linux-arm64@1.18.27` sha512-6PPJ+m5k…u76PcA== and `@1.18.32`
+  sha512-SDMw716o…S6s6uEgUA==, native binaries, isolated `HOME`, 2026-12-19, 1/1 each)
+- **A private server, never the background service.** `acp` always starts `opencode
+  serve --stdio --port 0` as its child (own process group, an ephemeral loopback port, a
+  random Basic-auth password in its environment only, its stdin pipe the ownership lease)
+  and talks to it over HTTP. No `service.json` is written. Stdin close, SIGTERM or SIGKILL
+  of `acp` ends the server within 1.5 s (lease EOF). (verified by running, 2.6.4, 6/6; source
+  `commands/handlers/acp.ts`, `services/standalone.ts`) Other subcommands (`opencode run`,
+  `models`, …) do start or attach to the shared background service (`opencode serve
+  --service`, setsid, `$XDG_STATE_HOME/opencode/service.json`), which keeps the
+  environment of whichever command started it. (verified by running, 2.6.4, 1/1)
+- **`initialize`:**
+  ```json
+  {"protocolVersion":1,
+   "agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true,"sse":false},
+     "promptCapabilities":{"embeddedContext":true,"image":true},
+     "sessionCapabilities":{"additionalDirectories":{},"close":{},"delete":{},"fork":{},"list":{},"resume":{}},
+     "_meta":{"opencode/child-session-updates":true}},
+   "authMethods":[{"description":"Run `opencode auth login` in the terminal","name":"Login with opencode","id":"opencode-login"}],
+   "_meta":{"steering":{"supported":true}},
+   "agentInfo":{"name":"OpenCode","version":"2.6.4"}}
+  ```
+  (verified by running, 2.6.4, every probe)
+- **Steering: `_session/steering`.** `_meta.steering.supported` advertises the extension
+  request `_session/steering` `{sessionId, prompt: ContentBlock[]}` ("Interim extension
+  until ACP has native mid-turn steering", `acp/agent.ts`). While a turn runs it answers
+  `{"outcome":"injected"}` and stores the prompt in the session's inbox as a steer, which
+  the running execution reads at its next step boundary, in the same ACP turn; idle, it
+  answers `{"outcome":"promptRequired","reason":"noRunningTurn"}` and stores nothing.
+  (source `acp/turn.ts`, `core/src/session/inbox.ts`)
+  - Sent during a running shell tool: read by the next model step, the turn's reply
+    follows it, one `session/prompt` result. (verified by running, 2.6.4, 3/3)
+  - Sent while the final, text-only step streams: still read in the same turn (the agent
+    continues after its text). (verified by running, 2.6.4, 2/2)
+  - Idle: `promptRequired`. (verified by running, 2.6.4, 1/1)
+  - **No receipt.** Nothing on ACP says when a steer is read: no `user_message_chunk`
+    for it in a live turn, the prompt result's `_meta` is `{}`; OpenCode's own
+    `session.inbox.delivered` stays inside the private server. (verified by running,
+    2.6.4, 5/5; source)
+  - A second `session/prompt` during a turn is **refused**: `-32603 "Internal error:
+    Session already has an active ACP prompt: ses_…"` (1.x joined it). (verified by
+    running, 2.6.4, 1/1)
+  - `session/cancel` with an injected, unread steer: the prompt resolves `cancelled`;
+    the steer stays in OpenCode's inbox (ACP's interrupt does not resume steering) and is
+    read with the next `session/prompt`, stored just before it — an empty `prompt: []`
+    works and the reply answers the steer. (verified by running, 2.6.4, 2/2; database
+    inspected)
+  - Race in the source: if the session goes idle between `_session/steering`'s activity
+    check and its inbox write, the steer stays queued, `injected`, for the next prompt
+    (comment in `acp/turn.ts`).
+- **Session updates** seen: `available_commands_update`, `session_info_update` (title;
+  `_meta["opencode/retry"]`; compaction marker), `agent_message_chunk` (with
+  `messageId`), `tool_call` / `tool_call_update` (shell: `name: "shell"`, `kind:
+  "execute"`, `rawInput.command`; completed with `content[].content.text` and
+  `rawOutput.metadata {status, truncated, exit}`, no `rawOutput.output`), `usage_update`,
+  and on `session/load` `user_message_chunk`. Prompt result: `{stopReason, usage
+  {inputTokens, outputTokens, totalTokens, cachedReadTokens?, cachedWriteTokens?}, _meta:
+  {}}`, as 1.x. (verified by running, 2.6.4)
+- **Compaction.** `/compact` as a prompt compacts; its prompt resolves `end_turn` with no
+  usage. With `clientCapabilities.session.compaction: {}`:
+  ```json
+  {"sessionUpdate":"compaction_update","compactionId":"msg_…","status":"in_progress"}
+  {"sessionUpdate":"compaction_summary_chunk","compactionId":"msg_…","content":{"type":"text","text":"##"}}
+  {"sessionUpdate":"compaction_update","compactionId":"msg_…","status":"completed",
+   "summary":[{"type":"text","text":"## Objective\n- User provided a secret word \"kiwi\" …"}]}
+  ```
+  (`failed` with `error`, `cancelled` otherwise). Without the capability:
+  `session_info_update` with `_meta["opencode/compaction"] {status, messageId, reason:
+  manual|auto}`, no summary. (verified by running, 2.6.4, 1/1 each) `session/load`
+  replays completed compactions the same way (source `acp/replay.ts`). 1.19.6 ignores the
+  capability. (verified by running, 1.19.6, 1/1)
+- **Child sessions** (the `subagent` tool). With
+  `clientCapabilities._meta["opencode/child-session-updates"]: true`: notifications
+  `opencode/session/child_update` `{rootSessionId, childSessionId, parentSessionId, depth,
+  title, type: "status", status: created|running|completed|failed|interrupted, error?}` or
+  `{…, type: "update", update: <SessionUpdate>}`; nothing of the child in the parent's
+  stream. Without it, the child's updates of the current turn are mixed into the parent's
+  `session/update`s, each with `_meta["opencode/child-session"] {id, parentID, depth,
+  title}` (its text as plain parent `agent_message_chunk`s). (verified by running, 2.6.4,
+  1/1 each) A child's permission request is forwarded as `session/request_permission`
+  (source `acp/translate.ts`; not seen by running).
+- **Permissions.** The default policy asked nothing headless (shell, and a `write`
+  outside the cwd, ran). (verified by running, 2.6.4, 2/2) With config `permission:
+  {bash: "ask"}`: `session/request_permission` with options `once` (`allow_once`),
+  `always` (`allow_always`), `reject` (`reject_once`), as 1.x. (verified by running,
+  2.6.4, 1/1)
+- **Resume.** A new `acp` process `session/load`s a session made by an earlier one
+  (replay, then the agent answers from it), also after moving the whole `HOME` to another
+  path; the conversation is in `$XDG_DATA_HOME/opencode/opencode.db`. `session/load`
+  with another cwd than the session's fails `-32602 … does not belong to cwd`. (verified
+  by running, 2.6.4, 1/1 each)
+- **Images, MCP.** An ACP `image` block is read (the word in lux's test PNG). An HTTP MCP
+  server with `headers` is used and every request carries the header. (verified by
+  running, 2.6.4, 1/1 each)
+- **Config.** 2.x reads `~/.config/opencode/opencode.json`, migrating a 1.x `provider`
+  block (`npm`, `options.baseURL/apiKey`, `models`) to 2.x `providers`; `{env:VAR}` works;
+  a 1.x `~/.local/share/opencode/auth.json` key is used for a provider with no `apiKey`.
+  (verified by running, 2.6.4)
 
 ---
 
@@ -490,8 +666,10 @@ Checked 2026-09-24 against the same CLI versions, with a real MCP server
   `{"type":"content","content":{"type":"text","text":..}}`. (from
   docs/source; lux passes them through as `acp.tool_call` and
   `acp.tool_call_update` events)
-- Not verified: OpenCode actually connecting to an HTTP server given this
-  way (no live run with a model).
+- OpenCode 1.19.6 connects to an HTTP server given this way, with its
+  headers (`initialize`, `tools/list`, every request authorised; verified by
+  running, 1/1). Not verified: a model-initiated call (haiku did not call the
+  tool in the one run).
 
 **Claude Code**
 - `--mcp-config <file>` takes `{"mcpServers":{"<name>":{"type":"http","url":..,"headers":{..}}}}`,
@@ -518,6 +696,8 @@ Checked 2026-09-24 against the same CLI versions, with a real MCP server
   with `env_http_headers`. Other keys: `bearer_token_env_var`,
   `http_headers` (literal values, which would put a secret in argv).
   (verified by running `codex mcp add --help` and `codex -c … mcp list`)
+- The header variable must be in **Codex's** environment: without it the server
+  reports `failed`, "The t MCP server is not logged in" (0.179.0).
 - With those overrides, `app-server` connects on `thread/start`
   (`mcpServer/startupStatus/updated` notifications: `starting`, then
   `ready`) with the header from the variable, and lists the tools.
@@ -528,15 +708,17 @@ Checked 2026-09-24 against the same CLI versions, with a real MCP server
   `error` (`{"message"}` or null), `durationMs`, in `item/started` and
   `item/completed`. (from docs/source: `codex app-server
   generate-json-schema`; lux-fake mirrors it)
-- Not verified: a model-initiated `mcpToolCall` item on the wire. In the
-  one live turn tried, the model answered that it had no such server,
-  although Codex had connected to it and listed its tools.
+- A model-initiated call on the wire (verified by running, 0.179.0, 1/1):
+  `{"type":"mcpToolCall","server":"t","tool":"echo","status":"completed",
+  "result":{"content":[{"type":"text","text":"echo: hello"}],"structuredContent":null,"_meta":null},"error":null, …}`.
 
 ---
 
 ## 6. Images on input (`attachments`, `workload.attachments`)
 
 Checked 2026-10-02 with claude 2.1.207, codex 0.145.0 and opencode 1.18.18
+(and again 2026-12-19 with claude 2.1.353, codex 0.179.0, opencode 1.19.6, by
+the probe scripts: same shapes, each answered the word)
 through llm-proxy (claude-haiku-4-5; gpt-5.6-sol; claude-haiku-4.5), by
 `tests/suites/test_input_images.py::test_real_agent_reads_an_image`: a PNG
 of a word in block letters and "What word is written in the image? Reply
@@ -606,8 +788,149 @@ lux fails the input with `the agent does not take images`:
 
 ---
 
+## 7. Antigravity CLI (agy) `acp`
+
+Verified 2026-12-19 against agy 1.6.1 (linux arm64, the tarball's single
+`antigravity` executable), driven over stdio by a Python JSON-RPC client
+and by lux's own `agy` adapter, with an isolated `HOME` and gateway auth
+(`AGY_LLM_GATEWAY_URL` the gateway's root, `AGY_LLM_GATEWAY_API_KEY`,
+`AGY_LLM_GATEWAY_WIRE_PROTOCOL=genai`,
+`AGY_LLM_GATEWAY_MODELS=claude-haiku-4-5,gemini-3.1-flash-lite`). Recorded,
+sanitized runs: `internal/adapter/testdata/agy-1.6.1-*.ndjson`.
+
+**Auth, process, state**
+- Gateway mode needs no sign-in and no `authenticate` call: `initialize`,
+  `session/new` and `session/prompt` work on an empty `HOME`. agy still
+  lists `authMethods` (`oauth-personal`, `gemini-api-key`,
+  `agent-platform`) in `initialize`. Without the variables, `session/new`
+  fails at once: `{"code":-32000,"message":"Authentication required"}`.
+  (verified by running)
+- The key is sent to the gateway as a Bearer token and written to no file
+  under `HOME`. The only outbound connection during turns is to the
+  gateway. (verified by running)
+- `agy acp` runs its language server in its own process (the log:
+  `Starting language server process with pid <its pid>`), on a random
+  localhost port; it neither starts nor attaches to a shared `agy server`,
+  and leaves no process behind. `acp` takes no `--no-server` (it prints its
+  usage). No TTY needed; it writes only under `$HOME/.gemini` and `/tmp`.
+  In ACP mode it never ran its self-updater (print mode `-p` did, in the
+  background, on its first run). (verified by running)
+- State: the conversation is `$HOME/.gemini/antigravity-cli/conversations/<session id>.db`
+  (SQLite); `brain/<id>/` has a transcript and tool outputs. After a short
+  session the whole `~/.gemini` was 1.6 MB, 1 MB of it a re-extracted
+  `builtin/`. agy also writes config it recreates (`~/.gemini/config/`,
+  `installation_id`, `jetski_state.pbtxt`). (verified by running)
+
+**Session and turns**
+- `initialize` (`protocolVersion: 1`) → `agentCapabilities`:
+  `loadSession: true`, `promptCapabilities {image, audio, embeddedContext}: true`,
+  `sessionCapabilities {resume, close, load, list, additionalDirectories, fork}`,
+  `mcpCapabilities.http: true`, `_meta.antigravity {tier, systemPrompt.append, autoReview, turnUsage}`;
+  `agentInfo` `Antigravity ACP Server 1.6.1`. (verified by running)
+- `session/new {cwd, mcpServers}` → `{sessionId (a UUID), models
+  {availableModels, currentModelId}, modes, configOptions}`. The session's
+  model is the first of `AGY_LLM_GATEWAY_MODELS`. (verified by running)
+- `session/update`s: `agent_thought_chunk` and `agent_message_chunk`, each
+  with `"messageId":"step-N"` (one id per model step);
+  `tool_call` / `tool_call_update` (ACP fields plus agy's `name` and
+  `args`: a shell command is `name: run_command`, `kind: execute`,
+  `rawInput.CommandLine`, `status` in_progress → pending (asking
+  permission) → in_progress → completed or failed, `rawOutput {output,
+  exit_code}`); `usage_update {used, size}` (after each step with
+  `_meta.antigravity.turnUsage`); `session_info_update {title}`;
+  `available_commands_update`. No `plan` was seen. (verified by running)
+- `session/prompt` result: `{"stopReason":"end_turn","usage":{"inputTokens","outputTokens","cachedReadTokens","cachedWriteTokens","thoughtTokens","totalTokens"}}`;
+  an empty prompt is refused `-32602 Empty prompt`. (verified by running)
+- A shell command that outlasts `WaitMsBeforeAsync` (agy picks it, often
+  5 s) goes on as a background task; the model may say so and end its
+  step, and a later step reads the result, in the same turn. (verified by
+  running)
+
+**Input during a turn**
+- A second `session/prompt` during a turn joins it; agy reads it at its
+  next model step: after the running `run_command` ends (`FIRST BANANA`),
+  or after the text step running when it came (a story that then ended
+  with the word asked for). Two steers: both read (`FIRST BANANA CHERRY`).
+  (verified by running, 5/5)
+- agy answers the turn's newest prompt so far `{"stopReason":"end_turn"}`
+  (with the usage so far, or none) within 5 ms of the next one arriving,
+  and only the newest when the turn ends, with the turn's stop reason and
+  usage. After a `session/cancel` the newest is answered `cancelled`, the
+  others having been answered `end_turn`. (verified by running, 7/7)
+- No receipt: a steer is not echoed during the running turn
+  (`user_message_chunk` comes in a `session/load` replay, and when the next
+  turn starts after a cancel: there agy echoed the last unread steer, then
+  the new prompt, `internal/adapter/testdata/agy-1.6.1-steer-cancel.ndjson`),
+  and the early `end_turn` is sent when agy takes the steer, before a step
+  has read it. No `_meta` or extension method for steering is advertised.
+  (verified by running)
+- Print mode (`agy --input-format stream-json --output-format stream-json -p=`,
+  input lines `{"event":"user","message":{"role":"user","content":"…"}}`)
+  runs a message sent during a turn as the next turn (two `result`
+  events). Its events: `init`, `step_update {step_index, state, step_type:
+  user_input | agent_response | tool, text_delta, tool_info, usage}`,
+  `result`. (verified by running)
+
+**Interrupt and stop**
+- `session/cancel` ends the turn within 5 ms (`cancelled`); agy keeps
+  running and the next prompt works; the running tool's process (agy runs
+  it in a process group of its own) is killed. (verified by running, 3/3)
+- Steers joined to a turn and not read when it is cancelled stay in the
+  conversation as user messages, unanswered; agy runs none of them, and
+  the next turn's first step has them in context (asked "which words did I
+  ask you to remember": `MANGO, LEMON`). (verified by running, 2/2)
+- Closing stdin, SIGTERM and SIGINT, during a tool call: exit 0 within
+  60 ms, no process left, the conversation saved (it loads and recalls
+  what was said). (verified by running, 3/3 each)
+
+**Resume**
+- `session/load {sessionId, cwd, mcpServers}` in a new process replays
+  the conversation before its response (`user_message_chunk`,
+  `agent_thought_chunk`, `agent_message_chunk`, `tool_call` completed),
+  then sends `available_commands_update`, `usage_update`,
+  `session_info_update`; the conversation is intact. `session/resume`
+  (same params) restores it without the replay. (verified by running)
+- With `~/.gemini` copied into another `HOME` path and another `cwd`, and
+  even with only `conversations/<id>.db` copied into an empty `HOME`,
+  `session/load` works and the conversation is intact. (verified by
+  running)
+
+**Permissions, images, MCP**
+- `session/request_permission` (request id a string, `"1"`) for
+  `run_command` and MCP tool calls, with options
+  `[{"optionId":"allow","kind":"allow_once"},{"optionId":"deny","kind":"reject_once"}]`;
+  writing a file in the workspace asks nothing. `--dangerously-skip-permissions`
+  suppresses the requests. The model's `ask_question` tool sends no
+  request: the turn ends with the question as its reply. (verified by
+  running)
+- An ACP `image` block: the model read the word in the PNG, idle and
+  mid-turn. (verified by running)
+- MCP over `session/new` works (agy POSTs `server/discover` first, then
+  `initialize`), but agy stores the servers, **header values included**, in
+  the conversation db. The same server in a plugin,
+  `~/.gemini/config/plugins/<name>/{plugin.json,mcp_config.json}`
+  (`{"mcpServers":{"<name>":{"url":"…","headers":{…}}}}`; `serverUrl` is
+  accepted too), both files links to read-only files elsewhere: the tool
+  is called with the header, and the value is copied nowhere under `HOME`.
+  A dangling link is ignored. `${VAR}` in a header value is not expanded.
+  (verified by running)
+
+**Not on ACP**
+- Compaction: `/compact` as a prompt compacts (the transcript gets a
+  `CHECKPOINT` step, "Resuming from a compaction", and the conversation
+  survives), but the turn ends with no reply text and no update saying so.
+  (verified by running, 1/1)
+- Subagents: `invoke_subagent` runs a child conversation (a second
+  `conversations/*.db`), shown on ACP only as the parent's tool call
+  (`args {Prompt, Role, Model}`), with no result content and no update for
+  the child's session. (verified by running, 1/1)
+
+---
+
 ## Sources
 
+- agy: the probes are kept outside the repository; the recorded runs in
+  `internal/adapter/testdata/agy-1.6.1-*.ndjson` are two of them, sanitized.
 - Claude Code, Codex, OpenCode: live protocol captures driven from Python scripts talking
   raw stdio to `claude -p ... --output-format stream-json`, `codex app-server`, and
   `opencode acp`, under `/tmp/lux-verify/` (scratch, not part of this repo).

@@ -91,6 +91,7 @@ func TestInputsDir(t *testing.T) {
 	ws := Volume{Name: "workspace", Path: "/workspace", Kind: "state"}
 	cache := Volume{Name: "cache", Path: "/cache", Kind: "ephemeral"}
 	codexVol := Volume{Name: "codex", Path: "/home/agent/.codex", Kind: "state"}
+	agyVol := Volume{Name: "agy", Path: "/home/agent/.gemini/antigravity-cli", Kind: "state"}
 	repoAtHome := &Git{Repositories: []Repository{{Name: "dots", Path: "/home/agent"}}}
 	for _, c := range []struct {
 		name, adapter string
@@ -100,6 +101,8 @@ func TestInputsDir(t *testing.T) {
 	}{
 		{"agent home volume", "claude-code", []Volume{ws, home}, nil, "/home/agent/.lux-inputs", "/home/agent"},
 		{"session volume of its own", "codex", []Volume{ws, home, codexVol}, nil, "/home/agent/.codex/.lux-inputs", "/home/agent/.codex"},
+		{"agy: the home's", "agy", []Volume{ws, home}, nil, "/home/agent/.lux-inputs", "/home/agent"},
+		{"agy: its session volume", "agy", []Volume{ws, home, agyVol}, nil, "/home/agent/.gemini/antigravity-cli/.lux-inputs", "/home/agent/.gemini/antigravity-cli"},
 		{"acp: the home's", "acp", []Volume{ws, home}, nil, "/home/agent/.lux-inputs", "/home/agent"},
 		{"acp: the first state volume", "acp", []Volume{cache, ws}, nil, "/workspace/.lux-inputs", "/workspace"},
 		{"checkout over the home", "claude-code", []Volume{home, ws}, repoAtHome, "/workspace/.lux-inputs", "/workspace"},

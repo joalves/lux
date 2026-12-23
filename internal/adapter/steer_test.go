@@ -190,8 +190,37 @@ func startWire(t *testing.T, ad Adapter, cfg proto.ShimConfig) (*agentWire, *inp
 // startWireSink is startWire reporting to sink.
 func startWireSink(t *testing.T, ad Adapter, cfg proto.ShimConfig, sink Sink) *agentWire {
 	t.Helper()
+	return startWireGated(t, ad, cfg, sink, nil)
+}
+
+// gatedWriter blocks a write with "session/prompt" in it, while gate is
+// open (not closed): the agent not reading its stdin.
+type gatedWriter struct {
+	io.WriteCloser
+	gate    chan struct{}
+	blocked chan struct{}
+	once    sync.Once
+}
+
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	if strings.Contains(string(p), `"session/prompt"`) {
+		g.once.Do(func() { close(g.blocked) })
+		<-g.gate
+	}
+	return g.WriteCloser.Write(p)
+}
+
+// startWireGated is startWireSink with the adapter's writes to the agent
+// going through gw, if not nil.
+func startWireGated(t *testing.T, ad Adapter, cfg proto.ShimConfig, sink Sink, gw *gatedWriter) *agentWire {
+	t.Helper()
 	toAgent, fromAdapter := io.Pipe()
 	fromAgent, toAdapter := io.Pipe()
+	var stdin io.WriteCloser = fromAdapter
+	if gw != nil {
+		gw.WriteCloser = fromAdapter
+		stdin = gw
+	}
 	w := &agentWire{t: t, in: bufio.NewScanner(toAgent), inPipe: toAgent, out: toAdapter, sent: make(chan map[string]json.RawMessage, 64), done: make(chan struct{}), scanned: make(chan struct{})}
 	// Lines with images run to megabytes.
 	w.in.Buffer(make([]byte, 64<<10), 64<<20)
@@ -203,7 +232,7 @@ func startWireSink(t *testing.T, ad Adapter, cfg proto.ShimConfig, sink Sink) *a
 			w.sent <- m
 		}
 	}()
-	p := &Process{Cmd: &exec.Cmd{}, Stdin: fromAdapter, Stdout: fromAgent, Stderr: io.NopCloser(strings.NewReader(""))}
+	p := &Process{Cmd: &exec.Cmd{}, Stdin: stdin, Stdout: fromAgent, Stderr: io.NopCloser(strings.NewReader(""))}
 	go func() {
 		defer close(w.done)
 		_ = ad.Run(context.Background(), p, cfg, sink)

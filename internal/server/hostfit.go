@@ -47,6 +47,7 @@ const (
 	// kindNonPreemptible: a non-preemptible Run, a spot host or a runner
 	// without CapNonPreemptible (its disk guard could stop the Run).
 	kindNonPreemptible
+	kindRegistryProxy // the Run has a registry grant, the runner no proxy
 )
 
 func shapeText(cpus float64, memory, disk int64) string {
@@ -104,6 +105,9 @@ func hostFit(r pendingRun, h *candidateHost) []fitBlocker {
 	}
 	if r.Spec.Spot && !slices.Contains(h.Caps, proto.CapSpotReclaim) {
 		constraint(kindSpotReclaim, "host's lux-runner lacks spot reclamation support")
+	}
+	if r.Registry && !slices.Contains(h.Caps, proto.CapRegistryProxy) {
+		constraint(kindRegistryProxy, "host's lux-runner lacks the registry proxy")
 	}
 	// A chosen host is held to it too: the guarantee is the Run's.
 	if r.Spec.NonPreemptible() {
@@ -163,7 +167,7 @@ type waitCapacity struct {
 }
 
 // waitKinds is the reason's fixed order: the resource kinds, then constraints.
-var waitKinds = [...]string{"cpus", "memory", "disk", "runs", "labels", "nested", "syncModes", "nonPreemptible", "shape", "diskPressure"}
+var waitKinds = [...]string{"cpus", "memory", "disk", "runs", "labels", "nested", "syncModes", "nonPreemptible", "registryProxy", "shape", "diskPressure"}
 
 // add counts h's blockers, unless one of them rules h out for this Run on
 // pool, tenancy or chosen-host grounds, or h is not connected to this luxd
@@ -184,6 +188,8 @@ func (w *waitCapacity) add(blockers []fitBlocker) {
 			kind = "syncModes"
 		case kindNonPreemptible:
 			kind = "nonPreemptible"
+		case kindRegistryProxy:
+			kind = "registryProxy"
 		case kindShape:
 			kind = "shape"
 		case kindDiskPressure:
@@ -236,6 +242,8 @@ func (w *waitCapacity) reason(r pendingRun) string {
 			what = plural(n, "runs a lux-runner", "run lux-runners") + " without sync modes (its sync asks for fast-forward or fetch)"
 		case "nonPreemptible":
 			what = "cannot take a non-preemptible Run (a spot instance, or a lux-runner without its support)"
+		case "registryProxy":
+			what = plural(n, "runs a lux-runner", "run lux-runners") + " without the registry proxy (the Run has registry.access)"
 		case "shape":
 			sh := r.Shape
 			what = plural(n, "does", "do") + " not advertise its pool's shape (" + shapeText(sh.CPUs, int64(sh.Memory), int64(sh.Disk)) + ") with disk scaling"

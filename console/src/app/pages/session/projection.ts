@@ -236,6 +236,7 @@ export class SessionProjection {
       if (foldLux(b, ev.type, ev.data)) continue;
       switch (b.adapter) {
         case "acp":
+        case "agy":
           foldACP(b, ev.type, ev.data);
           break;
         case "opencode":

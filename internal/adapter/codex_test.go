@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -566,5 +567,118 @@ func TestCodexResumeFallbackRolloutNotYetWritten(t *testing.T) {
 	}
 	if !log.has("warning thread/resume failed, starting a new thread: ") {
 		t.Fatalf("no resume warning: %q", log.lines())
+	}
+}
+
+// Codex's approval requests are answered with the decision each kind takes
+// (codex 0.155.1 and 0.179.0, generate-json-schema; by running on both, an
+// item/commandExecution/requestApproval answered "approved" is a rejection
+// and "accept" runs the command). A request lux cannot answer unattended
+// gets an error, never an answer of another request's shape.
+func TestCodexApprovalAnswers(t *testing.T) {
+	_, w, _ := cxHandshake(t, "", proto.ShimConfig{})
+	cases := []struct{ method, params, want string }{
+		{"item/commandExecution/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"exec-1","command":"touch made.txt","availableDecisions":["accept","decline"]}`,
+			`{"result":{"decision":"accept"}}`},
+		{"item/fileChange/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"fc-1"}`,
+			`{"result":{"decision":"accept"}}`},
+		{"execCommandApproval", `{"conversationId":"` + cxThread + `","callId":"c1","command":["touch","x"]}`,
+			`{"result":{"decision":"approved"}}`},
+		{"applyPatchApproval", `{"conversationId":"` + cxThread + `","callId":"c2"}`,
+			`{"result":{"decision":"approved"}}`},
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p1","cwd":"/w","startedAtMs":1,"permissions":{"network":{"enabled":true}}}`,
+			`{"result":{"permissions":{"network":{"enabled":true}},"scope":"turn"}}`},
+		// No permissions asked (missing or null): an empty grant, which
+		// the schema's GrantedPermissionProfile allows.
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p2","cwd":"/w","startedAtMs":1}`,
+			`{"result":{"permissions":{},"scope":"turn"}}`},
+		{"item/permissions/requestApproval", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"p3","cwd":"/w","startedAtMs":1,"permissions":null}`,
+			`{"result":{"permissions":{},"scope":"turn"}}`},
+		{"item/tool/requestUserInput", `{"threadId":"` + cxThread + `","turnId":"t1","itemId":"q1","questions":[]}`,
+			`{"error":{"code":-32601,"message":"lux runs unattended and cannot answer item/tool/requestUserInput"}}`},
+	}
+	for i, tc := range cases {
+		id := 100 + i
+		w.send(fmt.Sprintf(`{"id":%d,"method":%q,"params":%s}`, id, tc.method, tc.params))
+		var got map[string]json.RawMessage
+		select {
+		case got = <-w.sent:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s: no answer", tc.method)
+		}
+		if string(got["id"]) != fmt.Sprint(id) {
+			t.Fatalf("%s: answered id %s", tc.method, got["id"])
+		}
+		delete(got, "id")
+		delete(got, "jsonrpc")
+		b, _ := json.Marshal(got)
+		if string(b) != tc.want {
+			t.Errorf("%s: answered %s, want %s", tc.method, b, tc.want)
+		}
+	}
+	w.exit()
+}
+
+// codex 0.179.0 (testdata/codex-0.179.0-steer-mid-tool.jsonl, by running,
+// 9/9; from 0.163, where code mode yields on new input by default): a steer
+// sent while a shell command runs is read by the model's next step at
+// once, while the command still runs: its userMessage item comes 5 ms after
+// the turn/steer result, before the command's item/completed (0.155 to
+// 0.160 emitted it after). lux reports it consumed at that item, still one
+// turn, one turn end, then idle.
+func TestCodex0_179SteerReadWhileTheToolRuns(t *testing.T) {
+	lines := testdataLines(t, "codex-0.179.0-steer-mid-tool.jsonl")
+	log := &inputSink{}
+	c := NewCodex()
+	w := startWireSink(t, c, proto.ShimConfig{Prompt: "Run the shell command `sleep 25 && echo slept`, then reply with just: done"}, cxRelays{log})
+	calls := []string{"initialize", "thread/start", "turn/start"}
+	steered := false
+	for _, l := range lines {
+		var m struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if err := json.Unmarshal([]byte(l), &m); err != nil {
+			t.Fatal(err)
+		}
+		if m.ID != nil && m.Method == "" {
+			method := "turn/steer"
+			if len(calls) > 0 {
+				method, calls = calls[0], calls[1:]
+			} else if steered {
+				t.Fatal("a second response in the capture")
+			}
+			if method == "turn/steer" {
+				c.Deliver(proto.Input{RequestID: "steer-1", Text: "Also end your final reply with the word BANANA."})
+				steered = true
+			}
+			id, _ := w.next(method)
+			w.send(`{"id":` + id + strings.TrimPrefix(l, `{"id":`+string(m.ID)))
+			if method == "turn/steer" {
+				log.wait(t, "accepted steer-1 next_step receipt=true")
+			}
+			continue
+		}
+		w.send(l)
+		if strings.Contains(l, `"clientId":"steer-1"`) && strings.Contains(l, `"item/started"`) {
+			log.wait(t, "consumed steer-1")
+		}
+	}
+	log.wait(t, "relay codex.turn/completed 01a28eef-934f-7ac2-835b-cfe52a0f9959")
+	w.exit()
+	got := slices.DeleteFunc(log.lines(), func(l string) bool { return strings.HasPrefix(l, "relay ") || strings.HasPrefix(l, "stdout ") })
+	want := []string{"idle", "busy", "accepted prompt next_step receipt=true", "consumed prompt",
+		"accepted steer-1 next_step receipt=true", "consumed steer-1", "turn_end", "idle"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	// Consumed before the command it arrived during completed: the
+	// command's output delta (the one before its item/completed) is
+	// relayed after.
+	all := log.lines()
+	consumed := slices.Index(all, "consumed steer-1")
+	delta := slices.IndexFunc(all, func(l string) bool { return strings.HasPrefix(l, "relay codex.item/commandExecution/outputDelta") })
+	if consumed < 0 || delta < consumed {
+		t.Fatalf("steer consumed at %d, the command's output at %d: %q", consumed, delta, all)
 	}
 }

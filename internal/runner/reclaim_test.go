@@ -25,6 +25,9 @@ func TestShimKnowsReclaim(t *testing.T) {
 	if !shimKnowsReclaim(shim) || !shimKnowsSyncModes(shim) {
 		t.Fatal("this tree's lux-shim: no reclaim or no sync modes")
 	}
+	if caps := (&Runner{shimRegistry: shimKnowsRegistry(shim)}).capabilities(); !slices.Contains(caps, proto.CapRegistryProxy) {
+		t.Fatalf("Hello with this tree's lux-shim: %v", caps)
+	}
 	old := filepath.Join(dir, "old-shim")
 	script := "#!/bin/sh\nif [ \"$1\" = sync ]; then echo '[{\"repo\":\"probe\",\"ref\":\"\",\"mode\":\"" + proto.SyncModeProbe + "\",\"status\":\"failed\"}]'; exit 0; fi\n" +
 		"echo 'lux-shim: no config' >&2; exit 125\n"
@@ -36,6 +39,9 @@ func TestShimKnowsReclaim(t *testing.T) {
 	}
 	if shimKnowsReclaim(old) || shimKnowsReclaim(filepath.Join(dir, "missing")) {
 		t.Fatal("an old or missing lux-shim: reclaim")
+	}
+	if caps := (&Runner{shimRegistry: shimKnowsRegistry(old)}).capabilities(); slices.Contains(caps, proto.CapRegistryProxy) {
+		t.Fatalf("Hello with a shim lacking the registry proxy: %v", caps)
 	}
 	r := &Runner{shimSyncModes: true, shimReclaim: shimKnowsReclaim(old)}
 	if caps := r.capabilities(); slices.Contains(caps, proto.CapSpotReclaim) || !slices.Contains(caps, proto.CapSyncModes) {

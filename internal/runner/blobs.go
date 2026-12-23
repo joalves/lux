@@ -609,7 +609,8 @@ func (r *Runner) readopt(ctx context.Context) {
 		}
 		// No assignment after a restart: the spec it had, without secrets.
 		if st.Spec != nil {
-			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec, LiveSnapshotSec: st.LiveSnapshotSec}
+			p.assign = &proto.Assign{RunID: st.RunID, TenantID: st.TenantID, Epoch: st.Epoch, Spec: *st.Spec,
+				LiveSnapshotSec: st.LiveSnapshotSec, Registry: st.Registry}
 		}
 		// A state written before the container id was recorded: the Run's
 		// name, which nothing else on this host holds before readopt ends.
@@ -658,6 +659,7 @@ func (r *Runner) readopt(ctx context.Context) {
 						r.log.Warn("re-adopt: shim", "run", st.RunID, "err", err)
 					} else {
 						p.sendServers()
+						p.askRegistryScope(proto.AskAdopt)
 					}
 					p.supervise(context.WithoutCancel(ctx))
 				}()

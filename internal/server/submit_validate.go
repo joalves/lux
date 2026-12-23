@@ -15,7 +15,7 @@ import (
 // then whether it would start now, decided by the scheduler's own admission
 // (spotAdmission, or hostFit for a normal Run) over the same candidate hosts.
 // It writes nothing: no Run, event, secret, capacity history or pledge.
-func (s *Server) validateSubmit(ctx context.Context, p Principal, stored spec.RunSpec, raw spec.Resources) (*submitRunOutput, error) {
+func (s *Server) validateSubmit(ctx context.Context, p Principal, stored spec.RunSpec, raw spec.Resources, registry bool) (*submitRunOutput, error) {
 	answer := &SubmitAnswer{Valid: true}
 	var r pendingRun
 	err := s.db.Tx(ctx, store.Tenant(p.TenantID), func(tx pgx.Tx) error {
@@ -40,7 +40,7 @@ func (s *Server) validateSubmit(ctx context.Context, p Principal, stored spec.Ru
 		if err != nil {
 			return err
 		}
-		r = pendingRun{TenantID: p.TenantID, Spec: stored, PoolID: rp.ID, Shape: sh}
+		r = pendingRun{TenantID: p.TenantID, Spec: stored, PoolID: rp.ID, Shape: sh, Registry: registry}
 		return nil
 	})
 	if err != nil {

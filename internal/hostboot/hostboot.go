@@ -141,19 +141,26 @@ fi
 // FetchBinariesPath is where every format installs FetchBinariesScript.
 const FetchBinariesPath = InstallDir + "/lux-fetch-binaries.sh"
 
-// FetchBinariesScript is lux-runner.service's ExecStartPre. It appends
-// the subuid/subgid range if absent (the one place both formats do it:
-// Ignition has no "append if absent"), then downloads only the binaries
-// whose sha256 differs from luxd's manifest, verifies them against it
-// and X-Lux-Sha256, and installs the pair together. On any failure it
-// keeps previously verified binaries (exit 0) rather than leave the unit
-// dead.
+// FetchBinariesScript is lux-runner.service's ExecStartPre. It creates
+// the "containers" system user and appends its subuid/subgid range if
+// absent (the one place both formats do it: Ignition has no "append if
+// absent"), then downloads only the binaries whose sha256 differs from
+// luxd's manifest, verifies them against it and X-Lux-Sha256, and
+// installs the pair together. On any failure it keeps previously
+// verified binaries (exit 0) rather than leave the unit dead.
 const FetchBinariesScript = `#!/bin/bash
 [ -n "${BASH_VERSION:-}" ] || { echo "lux: fetch-binaries.sh needs bash, not sh" >&2; exit 1; }
 set -uo pipefail
 
 install_dir="` + InstallDir + `"
 
+# Podman 6 reads the range through libsubid, which finds nothing unless
+# "containers" is also a real user (Podman 5 read /etc/subuid directly).
+if ! getent passwd containers >/dev/null; then
+  gid=(); getent group containers >/dev/null && gid=(--gid containers)
+  useradd --system --no-create-home --shell /sbin/nologin "${gid[@]}" containers \
+    || echo "lux: could not create user containers; Podman 6 --userns=auto will fail" >&2
+fi
 grep -q '^containers:' /etc/subuid 2>/dev/null || echo '` + SubuidRange + `' >> /etc/subuid
 grep -q '^containers:' /etc/subgid 2>/dev/null || echo '` + SubuidRange + `' >> /etc/subgid
 

@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials/processcreds"
 	ecrtypes "github.com/aws/aws-sdk-go-v2/service/ecr/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	ststypes "github.com/aws/aws-sdk-go-v2/service/sts/types"
+	"github.com/aws/smithy-go"
 )
 
 const testPullRole = "arn:aws:iam::123456789012:role/lux-registry-pull"
@@ -187,6 +189,38 @@ func TestECRFailure(t *testing.T) {
 			return nil, errors.New("AccessDeniedException: ecr:GetAuthorizationToken")
 		}
 	}, "ecr:GetAuthorizationToken: AccessDeniedException", "")
+}
+
+// The SDK's error for an answer it could not read quotes it: neither
+// call's reaches the mint's error, wrapped or not.
+func TestECRUnreadableAnswer(t *testing.T) {
+	unreadable := &smithy.OperationError{ServiceID: "ECR", OperationName: "op", Err: &smithy.DeserializationError{
+		Err: errors.New(`invalid character after {"authorizationToken":"SENTINEL-token`), Snapshot: []byte("SENTINEL-token")}}
+	for step, setup := range map[string]func(*fakeECR){
+		"sts:AssumeRole": func(f *fakeECR) { f.fail = unreadable },
+		"ecr:GetAuthorizationToken": func(f *fakeECR) {
+			f.token = func() (*ecrtypes.AuthorizationData, error) { return nil, unreadable }
+		},
+	} {
+		requireECRFails(t, setup, step+": the answer could not be read", "SENTINEL")
+		src, fake := testECR(func() time.Time { return ecrNow })
+		setup(fake)
+		_, err := src.Mint(context.Background(), "acme")
+		if de := (*smithy.DeserializationError)(nil); errors.As(err, &de) {
+			t.Errorf("%s: wraps the SDK's error", step)
+		}
+	}
+}
+
+// Nor does its error for a credential_process whose output it could not
+// read, which quotes luxd's own keys.
+func TestECRCredentialProcessOutput(t *testing.T) {
+	_, unreadable := processcreds.NewProvider(`echo 'warning {"SecretAccessKey":"SENTINEL"}'`).Retrieve(t.Context())
+	if unreadable == nil || !strings.Contains(unreadable.Error(), "SENTINEL") {
+		t.Fatalf("the SDK's error does not quote the output: %v", unreadable)
+	}
+	requireECRFails(t, func(f *fakeECR) { f.fail = fmt.Errorf("get credentials: %w", unreadable) },
+		"sts:AssumeRole: luxd's credential_process failed", "SENTINEL")
 }
 
 // A response without a token or its expiry is no token.

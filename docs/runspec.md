@@ -13,7 +13,7 @@ image:
   ref: ghcr.io/acme/agent@sha256:…        # exactly one of ref or build
 
 workload:
-  adapter: claude-code          # generic | acp | claude-code | codex | opencode
+  adapter: claude-code          # generic | acp | claude-code | codex | opencode | agy
   command: [claude, --model, sonnet]      # default: the adapter's
   prompt: "Fix the flaky test in tests/api"
   attachments:                  # images with the first prompt (agent adapters)
@@ -455,7 +455,7 @@ lux resume run_x --timeout 4h  # 0s: no timeout
 
 `workload.idleTimeout` parks an agent after it has been idle for this long.
 Unset or `0` disables it. Otherwise it must be between `1m` and `24h`.
-Only `acp`, `claude-code`, `codex` and `opencode` report activity;
+Only `acp`, `claude-code`, `codex`, `opencode` and `agy` report activity;
 `generic` with a non-zero idle timeout is refused, 422 `invalid_spec`.
 
 The Run must be running and idle with no pending input. Pending means:
@@ -695,17 +695,46 @@ image:
 registry beyond pulling the Run's own image: the paths an integration
 (a CI bridge, a bot) needs its Run to read and push.
 
-> **Recorded and validated only.** luxd checks the request and records it
-> with the Run. No credential reaches the container, the runner or the
-> workload yet, and no AWS role is assumed: that is a later release. A Run
-> must not rely on it to pull or push today.
-
 ```yaml
 registry:
   access:
     read: [base/*, widgets/*]
     push: [widgets/cache/feature-x]
 ```
+
+The Run gets a **registry proxy**, an HTTP registry on its own loopback
+that holds the credential and forwards what the grant allows:
+
+- **Address.** `127.0.0.1:40999`, in `$LUX_REGISTRY`, the same in every
+  such Run. `$LUX_REGISTRY/widgets/app:1` is the integration's
+  `<host>/<repo_prefix>/widgets/app:1`. It is also served on the socket
+  `/.lux/services/.registry.sock`. It is plain HTTP: a client that
+  wants TLS even on loopback needs it listed as an insecure registry.
+- **No login.** The proxy asks for no credentials and ignores any it is
+  sent. The workload never sees the registry's token
+  ([where it is held](security.md#workloads)).
+- **Not ready at first.** The Run starts without waiting for its token.
+  Until it arrives, normally within seconds, registry requests get 503 with
+  `Retry-After`; build clients take that as a cache miss. The same happens
+  if luxd cannot renew the token before it expires.
+- **Status.** `GET http://$LUX_REGISTRY/_lux/registry` answers
+  `{"revision":0,"ready":true,"read":[...],"push":[...]}`: the grant in
+  force, and whether requests can be served now.
+- **Refusals.** A path outside `read` (or, for a push, `push`) gets 403
+  `DENIED`; deletes and anything that is not a repository's manifests,
+  blobs, tags or referrers are refused.
+- **Egress.** A Run with restricted egress needs no rule for it: lux also
+  allows the registry's host and its region's ECR layer bucket, on port 443
+  only. They are not added to the Run's `network.egress`. Like `host:`
+  rules, these match addresses, which AWS shares among its customers: the
+  workload itself can also reach other S3 buckets and other registries
+  served from them, with credentials of its own, and can send data there.
+  lux's token gives it no access to those.
+- **Hosts.** The Run is placed only on a host whose lux-runner has the
+  registry proxy; until one is available it waits and its `stateReason`
+  says so.
+
+The grant itself:
 
 - **Who may set it.** Only a service account's key whose account the
   operator gave a ceiling ([operations](operations.md#registry-access-ceilings)).
@@ -741,11 +770,14 @@ registry:
   request fits only a `/*` ceiling (`x/*` fits `x/*`, not exact `x`). One
   entry outside refuses the whole Run with 403 `registry_access_denied`,
   each such entry in `details`; nothing is narrowed or dropped.
-- **Size.** luxd compiles the grant into a session policy that will scope
-  the credential later. Over 2,048 bytes it is refused with 422
+- **Size.** luxd compiles the grant into the session policy that scopes
+  the credential. Over 2,048 bytes it is refused with 422
   `registry_policy_too_large`: ask for fewer or broader paths. The full
   name `<repo_prefix>/<path>` must also fit ECR's 256 characters (422
   `invalid_spec`).
+- **Reserved port.** Port 40999 is reserved in a Run with
+  `registry.access` (empty lists included): neither `network.ports` nor a
+  server can use it.
 - **Reading it back.** `GET /v1/runs/{id}`, and each Run in `GET /v1/runs`,
   shows the recorded grant as `registryAccess`: the canonical `read` and `push`, the submitting
   `serviceAccountId` (fixed for the Run's life), and a `revision`, 0 at
@@ -1573,6 +1605,7 @@ network:
   | `acp`, `opencode` | `mcpServers` on `session/new` and `session/load`, as ACP `http` servers with their headers. An agent that does not advertise `mcpCapabilities.http` gets none, and the Run gets a `lux.warning` saying so. |
   | `claude-code` | `--mcp-config` with a file on the secrets tmpfs (mode 0400, the workload user's; never on a volume or in a snapshot). The user's own MCP config still applies: no `--strict-mcp-config`. |
   | `codex` | `-c mcp_servers.<name>.url="…"` and `-c mcp_servers.<name>.env_http_headers={"Header"="LUX_MCP_<n>_<m>"}`; the values are in those environment variables of the agent's process (not init's, nor `lux exec`'s). Codex passes its environment on to the shell commands it runs, so those see them too. |
+  | `agy` | an agy plugin, `~/.gemini/config/plugins/lux-mcp/` (`plugin.json`, and `mcp_config.json` with each server's `url` and `headers`), each file a link to the secrets tmpfs (mode 0400, the workload user's). Not in `session/new`: agy would store the header values in its conversation, on the state volume. |
   | `generic` | nothing: the servers are not passed on. |
 - **A custom `workload.resume.command` is run as written:** an adapter adds
   nothing to it, so the MCP flags (claude-code and codex) are not added on
@@ -1650,7 +1683,8 @@ echo $LUX_SERVICE_TRACKER_API   # unix:/.lux/services/tracker-api.sock
 ## Network egress
 
 **Default deny.** A Run can reach only the CIDRs and hostnames in
-`network.egress`. A spec with no rules reaches nothing.
+`network.egress`. A spec with no rules reaches nothing. The one exception
+is what [`registry.access`](#registry-access) adds.
 
 - **CIDRs** are allowed as written.
 - **Hostnames** are resolved by the runner (not the container) when the Run

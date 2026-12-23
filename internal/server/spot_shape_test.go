@@ -107,6 +107,12 @@ func TestSpotDemandHonoursShape(t *testing.T) {
 	if want := []AdmissionBlocker{{Code: blockNormalPending, Hosts: 1}}; out.Body.WouldStartNow || !reflect.DeepEqual(out.Body.Blockers, want) {
 		t.Fatalf("dry run %+v, want %+v once the shaped Run could use h", out.Body, want)
 	}
+	// Nor can it with a registry grant: h's runner lacks the proxy.
+	grantRegistry(t, s, "normal")
+	out, err = s.submitRun(tenantCtx("t1"), &submitRunInput{ValidateOnly: true, Body: sp})
+	if err != nil || !out.Body.WouldStartNow {
+		t.Fatalf("dry run %+v (%v), want wouldStartNow beside a Run with a grant", out, err)
+	}
 }
 
 // Reclaiming for a shaped normal Run happens only on a host it could

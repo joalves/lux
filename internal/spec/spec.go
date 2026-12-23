@@ -113,7 +113,7 @@ type Build struct {
 }
 
 type Workload struct {
-	// generic | acp | claude-code | codex | opencode
+	// generic | acp | claude-code | codex | opencode | agy
 	Adapter string   `json:"adapter" yaml:"adapter"`
 	Command []string `json:"command,omitempty" yaml:"command,omitempty"`
 	Prompt  string   `json:"prompt,omitempty" yaml:"prompt,omitempty"`
@@ -192,6 +192,8 @@ func (s *RunSpec) ValidateServer(at string, sv Server) []string {
 		errs = append(errs, fmt.Sprintf("%s.port: need 1-65535", at))
 	} else if j := sv.Port - ServiceBasePort; j >= 0 && j < len(s.Workload.Services) && s.Workload.Services[j].Loopback {
 		errs = append(errs, fmt.Sprintf("%s.port: %d is service %q's loopback port", at, sv.Port, s.Workload.Services[j].Name))
+	} else if s.registryProxyPort(sv.Port) {
+		errs = append(errs, fmt.Sprintf("%s.port: %d is the registry proxy's port (registry.access)", at, sv.Port))
 	}
 	if sv.Command != nil && (len(sv.Command) == 0 || sv.Command[0] == "") {
 		errs = append(errs, fmt.Sprintf("%s.command: an empty command (leave it out for a port only)", at))
@@ -264,6 +266,16 @@ type Service struct {
 // ServiceBasePort: a loopback service's port is this plus its index in
 // workload.services, the same on every placement.
 const ServiceBasePort = 41000
+
+// RegistryProxyPort is the registry proxy's loopback port, the same in
+// every Run with registry.access, so image refs are stable.
+const RegistryProxyPort = 40999
+
+// registryProxyPort reports whether port is taken by the registry proxy:
+// only in a Run with registry.access, empty lists included.
+func (s *RunSpec) registryProxyPort(port int) bool {
+	return port == RegistryProxyPort && s.Registry != nil && s.Registry.Access != nil
+}
 
 // ServicePort is the loopback port of the named service, or 0.
 func (s *RunSpec) ServicePort(name string) int {
@@ -454,6 +466,14 @@ var Adapters = map[string]AdapterInfo{
 		StatePaths:     []string{"$HOME/.local/share/opencode"},
 		Steer:          Steer{Lands: "next_step", Receipt: true},
 	},
+	// Antigravity CLI over ACP: a second session/prompt joins the running
+	// turn (read at its next step), with no receipt. Its conversations are
+	// in ~/.gemini/antigravity-cli (docs/agent-protocols.md).
+	"agy": {
+		DefaultCommand: []string{"agy", "acp"},
+		StatePaths:     []string{"$HOME/.gemini/antigravity-cli"},
+		Steer:          Steer{Lands: "next_step"},
+	},
 }
 
 type AdapterInfo struct {
@@ -467,7 +487,7 @@ type AdapterInfo struct {
 // Steer is what an adapter does with input sent while the agent works.
 type Steer struct {
 	Lands   string `json:"lands" enum:"next_step,next_turn" doc:"When the agent reads input sent while it works: next_step, at its next model step (possibly within the running turn); next_turn, only once the running turn ends."`
-	Receipt bool   `json:"receipt" doc:"The adapter can report when the agent read an input (a lux.input.consumed record, an input.consumed event). Each input's accepted record says whether it will: it will not for Codex below 0.155, Claude Code without msg_lifecycle_v1, or an opencode command lux did not build."`
+	Receipt bool   `json:"receipt" doc:"The adapter can report when the agent read an input (a lux.input.consumed record, an input.consumed event). Each input's accepted record says whether it will: it will not for Codex below 0.155, Claude Code without msg_lifecycle_v1, OpenCode 2.x, or an opencode command lux did not build."`
 }
 
 // Duration marshals as a Go duration string ("4h", "90s").
@@ -672,7 +692,7 @@ func (s *RunSpec) Normalize(d Defaults) error {
 	}
 	if w.IdleTimeout.Duration != 0 {
 		if w.Adapter == "generic" {
-			fail("workload.idleTimeout: requires an agent adapter (acp, claude-code, codex or opencode); generic reports no activity")
+			fail("workload.idleTimeout: requires an agent adapter (acp, claude-code, codex, opencode or agy); generic reports no activity")
 		}
 		if w.IdleTimeout.Duration < time.Minute || w.IdleTimeout.Duration > 24*time.Hour {
 			fail("workload.idleTimeout: must be 0 (disabled) or between 1m and 24h")
@@ -930,6 +950,9 @@ func (s *RunSpec) Normalize(d Defaults) error {
 		ports[p.Name] = true
 		if j := p.Port - ServiceBasePort; j >= 0 && j < len(s.Workload.Services) && s.Workload.Services[j].Loopback {
 			fail("network.ports[%d]: %d is service %q's loopback port", i, p.Port, s.Workload.Services[j].Name)
+		}
+		if s.registryProxyPort(p.Port) {
+			fail("network.ports[%d]: %d is the registry proxy's port (registry.access)", i, p.Port)
 		}
 	}
 	servers := map[string]bool{}

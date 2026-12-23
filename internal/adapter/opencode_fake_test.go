@@ -183,3 +183,64 @@ func TestLuxFakeOpenCodeSubagentAsks(t *testing.T) {
 	}
 	wantRecords(t, slices.Delete(slices.Clone(got), at, at+2), want)
 }
+
+// Through lux-fake as OpenCode 1.x (its HTTP server): a steer sent during
+// a long tool goes as prompt_async and is accepted; an interrupt with no
+// text ends the turn cancelled, and the steer, carried, starts the next
+// turn (a prompt_async while no turn runs) and runs once. lux-fake does
+// not exit (lux#185: it indexed an empty id list there).
+func TestLuxFakeOpenCodeInterruptCarriesTheSteer(t *testing.T) {
+	bin := filepath.Join(t.TempDir(), "lux-fake")
+	if out, err := exec.Command("go", "build", "-o", bin, "github.com/marcioapm/lux/cmd/lux-fake").CombinedOutput(); err != nil {
+		t.Fatalf("build lux-fake: %v\n%s", err, out)
+	}
+	a, sink := NewOpenCode(), &agySink{}
+	cfg := proto.ShimConfig{Command: []string{bin, "acp"}, Workdir: t.TempDir(), Prompt: "sh sleep 60 && echo FIRST"}
+	argv, err := a.Command(cfg)
+	if err != nil || a.bus == nil {
+		t.Fatalf("command %q: %v", argv, err)
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Env = append(os.Environ(), "HOME="+t.TempDir())
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	stdin, _ := cmd.StdinPipe()
+	stdout, _ := cmd.StdoutPipe()
+	stderr, _ := cmd.StderrPipe()
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	ran := make(chan struct{})
+	go func() {
+		defer close(ran)
+		_ = a.Run(t.Context(), &Process{Cmd: cmd, Stdin: stdin, Stdout: stdout, Stderr: stderr}, cfg, sink)
+	}()
+	defer func() {
+		_ = a.Stop()
+		await(t, ran, "the adapter's return")
+		_ = cmd.Wait()
+	}()
+	sink.waitEvent(t, "sleep 60 \\u0026\\u0026 echo FIRST")
+	a.Deliver(proto.Input{RequestID: "carry-1", Text: "sh echo STEER"})
+	sink.wait(t, "accepted carry-1")
+	if !sink.has("accepted carry-1 next_step receipt=true") {
+		t.Fatalf("steer not accepted with a receipt: %q", sink.lines())
+	}
+	a.Deliver(proto.Input{RequestID: "int", Interrupt: true})
+	sink.waitEvent(t, "STEER\\n")
+	sink.waitLast(t, "idle")
+	select {
+	case <-ran:
+		t.Fatalf("the adapter returned (lux-fake exited): %q", sink.lines())
+	default:
+	}
+	ends := sink.turnEnds()
+	if len(ends) != 2 || !strings.Contains(ends[0], `"cancelled"`) || strings.Contains(ends[1], `"cancelled"`) {
+		t.Fatalf("turn ends %q; events:\n%s", ends, sink.all())
+	}
+	if n := strings.Count(sink.all(), "STEER\\n"); n == 0 || strings.Count(sink.all(), `"command":"echo STEER"`) > 1 {
+		t.Fatalf("steer ran %d times? events:\n%s", n, sink.all())
+	}
+	if slices.ContainsFunc(sink.lines(), func(l string) bool { return strings.HasPrefix(l, "failed") }) {
+		t.Fatalf("%q", sink.lines())
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -343,6 +344,7 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 	// A runner gone without a FIN or RST is otherwise noticed only by TCP
 	// keepalive, minutes later, holding its hub slot and socket meanwhile.
 	silence := runnerSilence(welcome.LeaseSeconds)
+	asks := make(chan struct{}, maxRegistryAsks)
 	for {
 		var f proto.Frame
 		if silent, err := readFrameWithin(ctx, ws, &f, silence); err != nil {
@@ -364,6 +366,14 @@ func (s *Server) serveRunnerWS(w http.ResponseWriter, r *http.Request) error {
 			}
 			_ = json.Unmarshal(f.Data, &ref)
 			s.hub.route(ref.SubID, f)
+		case proto.MsgRegistryAsk:
+			// Off the read loop: a mint takes seconds.
+			select {
+			case asks <- struct{}{}:
+				go func() { defer func() { <-asks }(); s.answerRegistryAsk(ctx, c.hostID, f) }()
+			default:
+				s.log.Warn("registry scope not sent", "host", c.hostID, "run", truncate(f.RunID, 64), "why", "too many asks at once")
+			}
 		default:
 			reply := s.handleReport(ctx, c.hostID, f)
 			select {
@@ -471,7 +481,7 @@ func (s *Server) pendingMessages(ctx context.Context, hostID string, undelivered
 					SELECT id, type, payload, host_id, `+barrier+` AS barrier
 					FROM host_messages
 					WHERE host_id = $1 AND acked_at IS NULL AND (NOT $2 OR delivered_at IS NULL)) host_messages
-				WHERE NOT (`+unsupportedSync+`)
+				WHERE NOT `+undeliverable+`
 				  AND NOT (`+registryExcluded("host_messages")+`)
 				  AND (barrier IS NULL OR id < barrier)
 				ORDER BY id LIMIT 500)
@@ -529,8 +539,18 @@ const unsupportedSync = `host_messages.type IN ('sync', 'assign')
 		ELSE '$.sync[*] ? (@.mode != "" && @.mode != "move")' END::jsonpath)
 	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'sync-modes' = ANY(h.capabilities))`
 
-// syncModesGone is the outcome of a sync refused at delivery.
-const syncModesGone = "the host's lux-runner no longer supports sync modes"
+// unsupportedRegistry, as unsupportedSync: an assignment with a registry
+// grant for a runner that would run it without the proxy.
+const unsupportedRegistry = `host_messages.type = 'assign' AND host_messages.payload ? 'registry'
+	AND NOT EXISTS (SELECT 1 FROM hosts h WHERE h.id = host_messages.host_id AND 'registry-proxy' = ANY(h.capabilities))`
+
+// undeliverable: a message its host's runner, as registered now, must not get.
+const undeliverable = `(` + unsupportedSync + ` OR ` + unsupportedRegistry + `)`
+
+const (
+	syncModesGone     = "the host's lux-runner no longer supports sync modes"
+	registryProxyGone = "the host's lux-runner no longer has the registry proxy"
+)
 
 // credentialedMsg is an unacked push or sync naming credentials, and
 // whether its host's latest registration has proto.CapGitCredentials.
@@ -541,8 +561,8 @@ type credentialedMsg struct {
 }
 
 // refuseUndeliverable settles, in place of delivering them, a host's
-// messages that must not reach its runner: unsupportedSync ones
-// (refuseSync) and credentialed ones it cannot deliver as asked
+// messages that must not reach its runner: undeliverable ones
+// (refuseUnsupported) and credentialed ones it cannot deliver as asked
 // (refuseUncredentialed). Both are found in one transaction, since this
 // runs on every delivery pass; each is settled in its own.
 func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
@@ -550,15 +570,15 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 		id    int64
 		runID string
 	}
-	var syncs []refused
+	var unsupported []refused
 	var creds []credentialedMsg
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id, coalesce(run_id, '') FROM host_messages
-			WHERE host_id = $1 AND acked_at IS NULL AND `+unsupportedSync+` ORDER BY id`, hostID)
+			WHERE host_id = $1 AND acked_at IS NULL AND `+undeliverable+` ORDER BY id`, hostID)
 		if err != nil {
 			return err
 		}
-		syncs, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (refused, error) {
+		unsupported, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (refused, error) {
 			var m refused
 			return m, r.Scan(&m.id, &m.runID)
 		})
@@ -582,23 +602,23 @@ func (s *Server) refuseUndeliverable(ctx context.Context, hostID string) error {
 	if err != nil {
 		return err
 	}
-	for _, m := range syncs {
-		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseSync(ctx, tx, hostID, m.id, m.runID) }); err != nil {
+	for _, m := range unsupported {
+		if err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error { return s.refuseUnsupported(ctx, tx, hostID, m.id, m.runID) }); err != nil {
 			return err
 		}
 	}
-	if len(syncs) > 0 {
+	if len(unsupported) > 0 {
 		s.Kick()
 	}
 	return s.refuseUncredentialed(ctx, hostID, creds)
 }
 
-// refuseSync settles an unsupportedSync message in place of delivering it,
-// and acks it. A running Run's sync ends failed: a failed git.sync per
-// repository, then sync.done. An assignment's placement, not yet started,
-// is lost and its Run queued again with its sync, so that hostFit waits
-// for a host with sync modes.
-func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id int64, runID string) error {
+// refuseUnsupported settles an undeliverable message in place of
+// delivering it, and acks it. A running Run's sync ends failed: a failed
+// git.sync per repository, then sync.done. An assignment's placement, not
+// yet started, is lost and its Run queued again with its sync, so that
+// hostFit waits for a host with the capability.
+func (s *Server) refuseUnsupported(ctx context.Context, tx pgx.Tx, hostID string, id int64, runID string) error {
 	// The Run first, then its message: as a report's transaction locks them.
 	var tenantID string
 	var current int
@@ -608,15 +628,20 @@ func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id in
 	var typ string
 	var epoch int
 	var payload json.RawMessage
-	err := tx.QueryRow(ctx, `SELECT type, coalesce(epoch, 0), payload FROM host_messages
-		WHERE id = $1 AND acked_at IS NULL AND `+unsupportedSync+` FOR UPDATE`, id).Scan(&typ, &epoch, &payload)
+	var noModes bool
+	err := tx.QueryRow(ctx, `SELECT type, coalesce(epoch, 0), payload, `+unsupportedSync+` FROM host_messages
+		WHERE id = $1 AND acked_at IS NULL AND `+undeliverable+` FOR UPDATE`, id).Scan(&typ, &epoch, &payload, &noModes)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil // acked, or the host has sync modes again
+		return nil // acked, or the host has the capability again
 	}
 	if err != nil {
 		return err
 	}
-	s.log.Warn("sync refused at delivery: no sync modes", "host", hostID, "run", runID, "epoch", epoch, "type", typ)
+	why := syncModesGone
+	if !noModes {
+		why = registryProxyGone
+	}
+	s.log.Warn("message refused at delivery", "why", why, "host", hostID, "run", runID, "epoch", epoch, "type", typ)
 	var later laterEvents
 	switch typ {
 	case proto.MsgSync:
@@ -644,7 +669,7 @@ func (s *Server) refuseSync(ctx context.Context, tx pgx.Tx, hostID string, id in
 			return err
 		}
 		if assigned && epoch == current {
-			if err := s.requeueUnstartedPlacement(ctx, tx, tenantID, runID, epoch, syncModesGone, &later, a); err != nil {
+			if err := s.requeueUnstartedPlacement(ctx, tx, tenantID, runID, epoch, why, &later, a); err != nil {
 				return err
 			}
 		}
@@ -791,8 +816,8 @@ func (s *Server) ackMessage(ctx context.Context, hostID string, id int64) error 
 	err := s.db.Tx(ctx, store.System(), func(tx pgx.Tx) error {
 		var typ, runID string
 		var epoch int
-		// An assignment's Run first, then the message: the order refuseSync
-		// and reports lock them in.
+		// An assignment's Run first, then the message: the order
+		// refuseUnsupported and reports lock them in.
 		if err := tx.QueryRow(ctx, `SELECT 1 FROM runs WHERE id = (SELECT run_id FROM host_messages
 				WHERE id = $1 AND host_id = $2 AND type = $3 AND acked_at IS NULL) FOR UPDATE`, id, hostID, proto.MsgAssign).Scan(new(int)); err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
@@ -838,6 +863,9 @@ func enqueue(ctx context.Context, tx pgx.Tx, hostID, runID string, epoch int, ty
 
 // enqueueID is enqueue, returning the message's id.
 func enqueueID(ctx context.Context, tx pgx.Tx, hostID, runID string, epoch int, typ string, payload any) (int64, error) {
+	if typ == proto.MsgRegistryScope {
+		return 0, fmt.Errorf("%s carries a live credential: never queued durably", typ)
+	}
 	var id int64
 	err := tx.QueryRow(ctx, `INSERT INTO host_messages (host_id, run_id, epoch, type, payload)
 		VALUES ($1, nullif($2, ''), nullif($3, 0), $4, $5) RETURNING id`, hostID, runID, epoch, typ, proto.Marshal(payload)).Scan(&id)

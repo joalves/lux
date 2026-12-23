@@ -15,8 +15,10 @@
 //     Run; a restricted Run's exception also needs the address in its
 //     allow set), then the hard blocks (sets blocked4 and blocked6:
 //     link-local and the metadata service, loopback, the control plane),
-//     then the Run's allow set, then drop. An unrestricted Run's chain
-//     accepts after the hard blocks instead;
+//     then the Run's allow set, then on TCP port 443 only its https set
+//     (hosts lux itself needs the Run to reach; absent without any), then
+//     drop. An unrestricted Run's chain accepts after the hard blocks
+//     instead;
 //   - input rules so a restricted Run reaches the host only on the DNS
 //     stub's port;
 //   - a DNS redirect: port 53 from any restricted Run goes to its stub.
@@ -135,6 +137,7 @@ type Firewall struct {
 type run struct {
 	unrestricted bool
 	hosts        map[string]bool // allowed hostnames, lowercased, no trailing dot
+	https        map[string]bool // as hosts, but allowed on TCP port 443 only
 	// wildcards are the *.<domain> rules as ".<domain>" suffixes (matched
 	// with spec.SuffixMatches). A name one matches joins hosts on its first
 	// lookup (admitted counts them). Runtime state only: a restarted
@@ -227,6 +230,7 @@ func Unloaded() *Firewall {
 // a valid, unique nftables identifier.
 func chainName(iface string) string { return "run_" + iface }
 func setName(iface string) string   { return "allow_" + iface }
+func httpsName(iface string) string { return "https_" + iface }
 
 // Apply loads a Run's egress rules for its bridge interface and starts its
 // DNS stub on the bridge's gateway. Call it before the container starts:
@@ -234,8 +238,9 @@ func setName(iface string) string   { return "allow_" + iface }
 // address before the bridge has it, so both hold from the first packet.
 // Idempotent. onDNS receives each distinct lookup the Run makes. With
 // unrestricted, the Run may reach anything but the hard blocks, and
-// resolves through the host's resolvers.
-func (f *Firewall) Apply(ctx context.Context, iface string, gateway netip.Addr, unrestricted bool, rules []spec.EgressRule, onDNS func(Lookup)) error {
+// resolves through the host's resolvers. https are exact hostnames a
+// restricted Run may also reach, on TCP port 443 only.
+func (f *Firewall) Apply(ctx context.Context, iface string, gateway netip.Addr, unrestricted bool, rules []spec.EgressRule, onDNS func(Lookup), https ...string) error {
 	// Re-applying keeps the Run's counters: only its rules are replaced.
 	f.remove(iface, false)
 	r, err := newRun(unrestricted, rules, onDNS)
@@ -243,6 +248,9 @@ func (f *Firewall) Apply(ctx context.Context, iface string, gateway netip.Addr, 
 		return err
 	}
 	if !unrestricted {
+		for _, h := range https {
+			r.https[spec.NormalHost(h)] = true
+		}
 		st, err := startStub(gateway, f, iface)
 		if err != nil {
 			return fmt.Errorf("dns stub on %s: %w", gateway, err)
@@ -251,7 +259,9 @@ func (f *Firewall) Apply(ctx context.Context, iface string, gateway netip.Addr, 
 	}
 	f.opMu.Lock()
 	f.mu.Lock()
-	err = f.transact(func() string { return egressScript(iface, unrestricted, r.cidrs) + f.runCountingScript(iface) })
+	err = f.transact(func() string {
+		return egressScript(iface, unrestricted, r.cidrs, len(r.https) > 0) + f.runCountingScript(iface)
+	})
 	if err == nil {
 		f.runs[iface] = r
 	}
@@ -274,7 +284,7 @@ func (f *Firewall) Apply(ctx context.Context, iface string, gateway netip.Addr, 
 // Run's allow set, so it lifts the block without granting egress. The
 // pairs sets are shared, so SetControlPlanePorts changes every Run's chain
 // at once.
-func egressScript(iface string, unrestricted bool, cidrs []netip.Prefix) string {
+func egressScript(iface string, unrestricted bool, cidrs []netip.Prefix, https bool) string {
 	c, s := chainName(iface), setName(iface)
 	var b strings.Builder
 	fmt.Fprintf(&b, "add chain inet lux %s\n", c)
@@ -292,6 +302,10 @@ func egressScript(iface string, unrestricted bool, cidrs []netip.Prefix) string 
 		fmt.Fprintf(&b, "add rule inet lux %s accept\n", c)
 	} else {
 		fmt.Fprintf(&b, "add rule inet lux %s ip daddr @%s accept\n", c, s)
+		if https {
+			fmt.Fprintf(&b, "add set inet lux %s { type ipv4_addr; flags interval; }\n", httpsName(iface))
+			fmt.Fprintf(&b, "add rule inet lux %s meta l4proto tcp ip daddr @%s tcp dport 443 accept\n", c, httpsName(iface))
+		}
 		fmt.Fprintf(&b, "add rule inet lux %s counter drop\n", c)
 		if len(cidrs) > 0 {
 			fmt.Fprintf(&b, "add element inet lux %s { %s }\n", s, join(cidrs))
@@ -315,18 +329,39 @@ func (f *Firewall) install(ctx context.Context, iface string, r *run) {
 
 func (f *Firewall) resolveRun(ctx context.Context, iface string, r *run) {
 	f.mu.Lock()
-	hosts := slices.Collect(maps.Keys(r.hosts))
+	hosts := r.names()
 	f.mu.Unlock()
-	for _, h := range hosts {
+	for h := range hosts {
 		f.addKnown(iface, h)
 		f.resolve(ctx, h)
 	}
 }
 
+// names are r's hosts and https, a copy. Call with f.mu held.
+func (r *run) names() map[string]bool {
+	all := maps.Clone(r.hosts)
+	maps.Copy(all, r.https)
+	return all
+}
+
+// setsFor are r's nft sets that take host's addresses. Call with f.mu held.
+func (r *run) setsFor(iface, host string) (sets []string) {
+	if r.unrestricted {
+		return nil
+	}
+	if r.hosts[host] {
+		sets = append(sets, setName(iface))
+	}
+	if r.https[host] {
+		sets = append(sets, httpsName(iface))
+	}
+	return sets
+}
+
 // newRun sorts a Run's rules: cidrs, exact hosts, and wildcards, which
 // are not resolved here but on a matching lookup (answerFor).
 func newRun(unrestricted bool, rules []spec.EgressRule, onDNS func(Lookup)) (*run, error) {
-	r := &run{unrestricted: unrestricted, hosts: map[string]bool{}, onDNS: onDNS, seen: map[string]bool{}}
+	r := &run{unrestricted: unrestricted, hosts: map[string]bool{}, https: map[string]bool{}, onDNS: onDNS, seen: map[string]bool{}}
 	for _, rule := range rules {
 		switch {
 		case rule.CIDR != "":
@@ -350,17 +385,22 @@ func newRun(unrestricted bool, rules []spec.EgressRule, onDNS func(Lookup)) (*ru
 // addKnown gives a Run the addresses already resolved for a host (by
 // another Run's rules): resolve only adds addresses that are new.
 func (f *Firewall) addKnown(iface, host string) {
+	var elems string
 	f.mu.Lock()
-	elems := f.knownElements(iface, host)
+	if r := f.runs[iface]; r != nil {
+		for _, set := range r.setsFor(iface, host) {
+			elems += f.knownElements(set, host)
+		}
+	}
 	f.mu.Unlock()
 	if elems != "" {
 		_ = f.nft(elems)
 	}
 }
 
-// knownElements is the nft line adding host's resolved addresses to the
+// knownElements is the nft line adding host's resolved addresses to a
 // Run's set, or "" if none are known. Call with f.mu held.
-func (f *Firewall) knownElements(iface, host string) string {
+func (f *Firewall) knownElements(set, host string) string {
 	var known []string
 	for ip := range f.resolved[host] {
 		known = append(known, ip.String())
@@ -368,7 +408,7 @@ func (f *Firewall) knownElements(iface, host string) string {
 	if len(known) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("add element inet lux %s { %s }\n", setName(iface), strings.Join(known, ", "))
+	return fmt.Sprintf("add element inet lux %s { %s }\n", set, strings.Join(known, ", "))
 }
 
 // Run keeps allowed hostnames resolved, for every Run, until ctx ends:
@@ -397,9 +437,7 @@ func (f *Firewall) refresh(ctx context.Context) {
 	f.mu.Lock()
 	names := map[string]bool{}
 	for _, r := range f.runs {
-		for h := range r.hosts {
-			names[h] = true
-		}
+		maps.Copy(names, r.names())
 	}
 	f.mu.Unlock()
 	var wg sync.WaitGroup
@@ -453,8 +491,8 @@ func (f *Firewall) resolve(ctx context.Context, host string) []netip.Addr {
 		}
 		var b strings.Builder
 		for iface, r := range f.runs {
-			if r.hosts[host] && !r.unrestricted {
-				fmt.Fprintf(&b, "add element inet lux %s { %s }\n", setName(iface), strings.Join(list, ", "))
+			for _, set := range r.setsFor(iface, host) {
+				fmt.Fprintf(&b, "add element inet lux %s { %s }\n", set, strings.Join(list, ", "))
 			}
 		}
 		// Known (so answered by the stub) only once the firewall allows
@@ -476,7 +514,7 @@ func (f *Firewall) resolve(ctx context.Context, host string) []netip.Addr {
 // one re-creates what the other prunes. Call with f.mu held.
 func (f *Firewall) listed(host string) bool {
 	for _, r := range f.runs {
-		if r.hosts[host] {
+		if r.hosts[host] || r.https[host] {
 			return true
 		}
 	}
@@ -618,11 +656,12 @@ func (f *Firewall) answerFor(iface, name string, qtype dnsmessage.Type) (allowed
 	}
 	if !r.hosts[name] {
 		if qtype != dnsmessage.TypeA {
-			ok := r.admissible(name)
+			ok := r.https[name] || r.admissible(name)
 			f.mu.Unlock()
 			return ok, nil
 		}
-		if !f.admit(iface, r, name) {
+		// First, even for an https name: a wildcard allows every port.
+		if !f.admit(iface, r, name) && !r.https[name] {
 			f.mu.Unlock()
 			return false, nil
 		}
@@ -646,7 +685,7 @@ func (f *Firewall) admit(iface string, r *run, name string) bool {
 	if !r.admissible(name) {
 		return false
 	}
-	if elems := f.knownElements(iface, name); elems != "" && f.nft(elems) != nil {
+	if elems := f.knownElements(setName(iface), name); elems != "" && f.nft(elems) != nil {
 		return false
 	}
 	r.hosts[name] = true
@@ -710,6 +749,9 @@ func (f *Firewall) remove(iface string, counters bool) map[string]proto.NetBytes
 		if !r.unrestricted {
 			script = fmt.Sprintf("delete element inet lux run_ifaces { %q }\n", iface) + script +
 				fmt.Sprintf("delete set inet lux %s\n", setName(iface))
+			if len(r.https) > 0 {
+				script += fmt.Sprintf("delete set inet lux %s\n", httpsName(iface))
+			}
 		}
 	}
 	var err error
@@ -730,7 +772,7 @@ func (f *Firewall) remove(iface string, counters bool) map[string]proto.NetBytes
 	}
 	delete(f.runs, iface)
 	if r != nil {
-		for h := range r.hosts {
+		for h := range r.names() {
 			if !f.listed(h) {
 				delete(f.resolved, h)
 			}

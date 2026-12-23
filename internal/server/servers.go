@@ -736,10 +736,21 @@ func checkServer(sp spec.RunSpec, sv spec.Server) error {
 	return nil
 }
 
+// withGrant is a stored spec with the Run's registry grant back in it, for
+// validation only: the stored spec never has it.
+func withGrant(sp spec.RunSpec, access *spec.RegistryAccess) spec.RunSpec {
+	if access != nil {
+		sp.Registry = &spec.Registry{Access: access}
+	}
+	return sp
+}
+
 // serverRun locks a Run for a change to its servers: its state, current
-// epoch and spec. 409 once it is terminated.
+// epoch and spec (withGrant). 409 once it is terminated.
 func serverRun(ctx context.Context, tx pgx.Tx, runID string) (state string, epoch int, sp spec.RunSpec, err error) {
-	err = tx.QueryRow(ctx, `SELECT state, current_epoch, spec FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state, &epoch, &sp)
+	var access *spec.RegistryAccess
+	err = tx.QueryRow(ctx, `SELECT state, current_epoch, spec, registry_access FROM runs WHERE id = $1 FOR UPDATE`, runID).Scan(&state, &epoch, &sp, &access)
+	sp = withGrant(sp, access)
 	if err == nil && terminal(state) {
 		err = errf(http.StatusConflict, "finished", "run is %s", state)
 	}

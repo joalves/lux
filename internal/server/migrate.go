@@ -101,7 +101,7 @@ func (s *Server) migrateRun(ctx context.Context, in *migrateRunInput) (*accepted
 		case placeOn != nil && *placeOn == current:
 			return errf(http.StatusConflict, "same_host", "the Run is already on that host")
 		}
-		if err := checkChosenHost(ctx, tx, &sp, placeOn); err != nil {
+		if err := checkChosenHost(ctx, tx, in.ID, &sp, placeOn); err != nil {
 			return err
 		}
 		var input *proto.Input

@@ -379,7 +379,7 @@ func TestIngressCountersAheadOfFilters(t *testing.T) {
 	}
 	// The filtering: egressScript is what Apply sends for the Run's filter
 	// whether or not ingress counting is on.
-	want := egressScript(runIface, false, []netip.Prefix{netip.MustParsePrefix("52.1.0.0/16")})
+	want := egressScript(runIface, false, []netip.Prefix{netip.MustParsePrefix("52.1.0.0/16")}, false)
 	found := false
 	for _, s := range scripts {
 		found = found || strings.HasPrefix(s, want)

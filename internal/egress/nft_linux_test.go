@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/marcioapm/lux/internal/spec"
 	"golang.org/x/sys/unix"
 )
 
@@ -29,7 +30,9 @@ func TestRealNft(t *testing.T) {
 	t.Cleanup(func() { _ = nftScript("table inet lux {}\ndelete table inet lux\n") })
 	newReal := func() *Firewall {
 		f := newFirewall([]netip.Prefix{netip.MustParsePrefix("198.51.100.7/32")},
-			func(context.Context, string) ([]netip.Addr, error) { return nil, nil }, nftScript, nftListCounters)
+			func(context.Context, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("203.0.113.7")}, nil
+			}, nftScript, nftListCounters)
 		if err := f.setup(); err != nil {
 			t.Fatalf("setup: %v", err)
 		}
@@ -38,8 +41,11 @@ func TestRealNft(t *testing.T) {
 	f := newReal()
 	ctx := context.Background()
 	gw := netip.MustParseAddr("127.0.0.1") // the stub needs an address it can bind
-	if err := f.Apply(ctx, "luxrestricted01", gw, false, nil, nil); err != nil {
+	if err := f.Apply(ctx, "luxrestricted01", gw, false, []spec.EgressRule{{CIDR: "203.0.113.0/24"}}, nil, "registry.example.com"); err != nil {
 		t.Fatalf("restricted Apply before classes: %v", err)
+	}
+	if out, err := exec.Command("nft", "get", "element", "inet", "lux", httpsName("luxrestricted01"), "{ 203.0.113.7 }").CombinedOutput(); err != nil {
+		t.Fatalf("the https host is not in its set: %v: %s", err, out)
 	}
 	realNft := f.nft
 	f.nft = func(s string) error { return realNft(s + "add rule inet lux nonexistent accept\n") }

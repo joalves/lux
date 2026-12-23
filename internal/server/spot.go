@@ -123,7 +123,7 @@ func (b blockerSet) classify(blockers []fitBlocker) bool {
 	}
 	for _, f := range blockers {
 		switch f.Kind {
-		case kindSpotReclaim, kindSyncModes, kindNonPreemptible:
+		case kindSpotReclaim, kindSyncModes, kindNonPreemptible, kindRegistryProxy:
 			b.add(blockCapability, f.Reason, nil)
 			return false
 		case kindDiskPressure:
@@ -483,7 +483,7 @@ func normalDemand(ctx context.Context, tx pgx.Tx, hosts []*candidateHost) ([]pen
 	}
 	slices.Sort(pools)
 	pools = slices.Compact(pools)
-	rows, err := tx.Query(ctx, `SELECT r.id, r.tenant_id, r.state, r.spec, r.pending_sync, coalesce(r.place_on, ''), r.pool_id, p.shape
+	rows, err := tx.Query(ctx, `SELECT r.id, r.tenant_id, r.state, r.spec, r.pending_sync, coalesce(r.place_on, ''), r.pool_id, p.shape, r.registry_access IS NOT NULL
 		FROM runs r LEFT JOIN pools p ON p.id = r.pool_id
 		WHERE r.state IN `+queuedRunStates+` AND NOT r.terminate_requested
 		  AND coalesce(r.spec->>'spot', '') <> 'true'
@@ -497,7 +497,7 @@ func normalDemand(ctx context.Context, tx pgx.Tx, hosts []*candidateHost) ([]pen
 	var out []pendingRun
 	for rows.Next() {
 		var r pendingRun
-		if err := rows.Scan(&r.ID, &r.TenantID, &r.State, &r.Spec, &r.PendingSync, &r.PlaceOn, &r.PoolID, &r.Shape); err != nil {
+		if err := rows.Scan(&r.ID, &r.TenantID, &r.State, &r.Spec, &r.PendingSync, &r.PlaceOn, &r.PoolID, &r.Shape, &r.Registry); err != nil {
 			return nil, false, err
 		}
 		out = append(out, r)

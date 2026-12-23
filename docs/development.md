@@ -11,7 +11,7 @@ internal/
   runner/       lux-runner: placements, snapshots, uploads, re-adoption
   podman/       Podman through its CLI
   shim/         lux-shim: PID 1, output file, redaction
-  adapter/      generic, acp, claude-code, codex
+  adapter/      generic, acp, claude-code, codex, opencode, agy
   proto/        luxd ↔ runner and runner ↔ shim messages
   spec/         the RunSpec: parsing, validation, defaults
   cli/, client/ the CLI and its API client
@@ -313,8 +313,15 @@ stream-json (`-p --input-format stream-json …`), and Codex's app-server
 (`app-server`), with the steering behaviour each real agent has: a prompt
 sent during a turn is read after the script line running when it came
 (the next step), with Claude Code's `command_lifecycle` frames, Codex's
-`userMessage` items, and OpenCode's event bus and `prompt_async` (`lux-fake
-acp --port <p>`). It follows a script from the prompt (`write f text`,
+`userMessage` items, OpenCode 1.x's event bus and `prompt_async`
+(`lux-fake acp --port <p>`), and agy's ACP (`lux-fake acp --agy`: a
+superseded prompt answered at once, `messageId` step ids, `run_command`
+tool calls, MCP servers from plugin files). `lux-fake acp --opencode2`
+speaks OpenCode 2.x instead: `--version` answers `opencode v2.6.4-lux-fake`
+and `--port` exits 1 as 2.x does, steers come as `_session/steering`, a
+second `session/prompt` mid-turn is refused, steers a cancelled turn did
+not read wait for the next prompt, and `compact` sends `compaction_update`
+with the summary (also replayed on `session/load`). It follows a script from the prompt (`write f text`,
 `sleep 5`, `history`, …; see `cmd/lux-fake/main.go`), keeps a transcript on
 a state volume, and resumes from it. Its ACP replies stream in chunks
 without line breaks, as real agents' do. `sh <command>` runs a command as
@@ -372,7 +379,8 @@ makes the harness build the agents' images):
 | --- | --- |
 | Claude Code | `LUX_TEST_ANTHROPIC_API_KEY`, optional `LUX_TEST_ANTHROPIC_BASE_URL`, `LUX_TEST_CLAUDE_MODEL` (default `haiku`) |
 | Codex | `LUX_TEST_OPENAI_API_KEY`, optional `LUX_TEST_OPENAI_BASE_URL`, `LUX_TEST_CODEX_MODEL` |
-| OpenCode | `LUX_TEST_OPENCODE_AUTH` (an `auth.json`), `LUX_TEST_OPENCODE_CONFIG` (an `opencode.json`), `LUX_TEST_OPENCODE_MODEL` (`provider/model`) |
+| OpenCode 1.x (`opencode`) and 2.x (`opencode2`) | `LUX_TEST_OPENCODE_AUTH` (an `auth.json`), `LUX_TEST_OPENCODE_CONFIG` (an `opencode.json`), `LUX_TEST_OPENCODE_MODEL` (`provider/model`); optional `LUX_TEST_OPENCODE_BIN`, `LUX_TEST_OPENCODE2_BIN` (the native binary of each) |
+| agy | `LUX_TEST_AGY_GATEWAY_URL` (an LLM gateway's root, e.g. `https://llmproxy.example.com`), `LUX_TEST_AGY_GATEWAY_API_KEY` (its key), `LUX_TEST_AGY_MODEL` (a model the gateway serves, e.g. `claude-haiku-4-5`); gateway auth with the `genai` wire protocol, never a Google sign-in |
 
 ```bash
 LUX_TEST_ANTHROPIC_API_KEY=sk-… uv run python run_tests.py suites/test_agents.py -m agents
@@ -383,12 +391,96 @@ binary, never a Node launcher) into a test image built from
 `tests/images/agent`. Credentials go in as secrets, never as mounted
 config.
 
+**OpenCode 1.x and 2.x** are two harnesses on the same adapter and
+credentials: `opencode-real` runs a 1.x binary, `opencode2-real` a 2.x one
+(each image holds it as `opencode`). The harness takes
+`LUX_TEST_OPENCODE_BIN` / `LUX_TEST_OPENCODE2_BIN` if set, else whichever
+of `opencode` and `opencode2` on `PATH` is a native binary of that major
+version (`--version`: `1.19.6`, `opencode v2.6.4`). To run against 2.x
+without installing it, take the platform package's binary from npm:
+
+```bash
+curl -sSLO https://registry.npmjs.org/@opencode/cli-linux-x64/-/cli-linux-x64-2.6.4.tgz   # or -linux-arm64
+tar xzf cli-linux-x64-2.6.4.tgz            # package/bin/opencode is the native binary
+LUX_TEST_OPENCODE2_BIN=$PWD/package/bin/opencode LUX_TEST_OPENCODE_AUTH=… LUX_TEST_OPENCODE_CONFIG=… \
+  LUX_TEST_OPENCODE_MODEL=… uv run python run_tests.py suites/test_agents.py -m agents -k opencode2
+```
+
+(`npm i -g @opencode/cli` links `opencode` and `opencode2` to the binary
+once its postinstall ran; without it `bin/opencode.exe` is a stub script.)
+2.x reads the same `opencode.json` (it migrates a 1.x `provider` block)
+and `auth.json` as 1.x.
+
+**Re-verifying an agent CLI.** `tests/agent-probes/opencode_acp.py` drives
+`opencode acp` over raw stdio, one scenario per run (steer during a tool,
+steer in the final step, cancel with an unread steer, compaction, child
+sessions, resume, images, MCP with headers via
+`tests/agent-probes/mcp_http_server.py`), and logs every message; its
+docstring says how to run it with an isolated `HOME`. It makes model calls
+and belongs to no suite. Run it against a new OpenCode release before
+changing what docs/agent-protocols.md §3b says.
+
 `suites/test_input_images.py::test_real_agent_reads_an_image` checks that
 each real CLI reads a steer's image. For OpenCode, the model's entry in
 `LUX_TEST_OPENCODE_CONFIG` must say it takes images (`"attachment": true`,
 `"modalities": {"input": ["text", "image"], "output": ["text"]}`) when it
 is a custom provider's: without it, the model answered that it does not
 support image input.
+
+agy is the Antigravity CLI's single executable: put it on the PATH as `agy`
+(or leave it named `antigravity`, as in its release tarball). Get it
+without its installer, which edits shell rc files: the updater manifest
+(`https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_arm64.json`,
+or `linux_amd64.json`) gives the tarball's `url` and `sha512`; check the
+sha512 and unpack the tarball's one file.
+
+#### Through an LLM gateway
+
+All three CLIs run against an OpenAI/Anthropic-compatible gateway (here an
+LLM proxy with Anthropic messages at its root and the OpenAI API under
+`/v1`). Verified 2026-12-19 with claude 2.1.353, codex 0.179.0, opencode
+1.19.6 and these models (cheap ones; check what your gateway routes with
+`GET <gateway>/v1/models`):
+
+| Agent | Variables | Model that worked |
+| --- | --- | --- |
+| Claude Code | `LUX_TEST_ANTHROPIC_BASE_URL=https://<gateway>` (the root, not `/v1`), `LUX_TEST_ANTHROPIC_API_KEY`, `LUX_TEST_CLAUDE_MODEL` | `claude-haiku-4-5` |
+| Codex | `LUX_TEST_OPENAI_BASE_URL=https://<gateway>/v1`, `LUX_TEST_OPENAI_API_KEY`, `LUX_TEST_CODEX_MODEL` | `gpt-5.6-luna`. Codex speaks the Responses API, streamed: the model must be routed for `/v1/responses` with `stream: true`. On the gateway used, `gpt-5.4-mini`, `gpt-5-mini`, `gpt-4.1-mini` and `gpt-5.4-nano` had no provider for it, and a turn ended `failed` after retries. Codex first tries a websocket to the gateway; a 405 there is logged as `Reconnecting… n/5` and it falls back to HTTPS by itself |
+| OpenCode | `LUX_TEST_OPENCODE_CONFIG` with a custom provider (below), `LUX_TEST_OPENCODE_AUTH='{"llmproxy":{"type":"api","key":"<key>"}}'`, `LUX_TEST_OPENCODE_MODEL=llmproxy/claude-haiku-4-5` | `claude-haiku-4-5` |
+
+An OpenCode config for a gateway. OpenCode takes a custom provider's key
+from `auth.json` under the provider's id (verified on 1.19.6), so the key
+stays out of the config and the harness checks it never reaches the output:
+
+```json
+{"provider": {"llmproxy": {"npm": "@ai-sdk/anthropic", "name": "llmproxy",
+   "options": {"baseURL": "https://<gateway>/v1"},
+   "models": {"claude-haiku-4-5": {"name": "claude-haiku-4-5", "tool_call": true, "attachment": true,
+     "modalities": {"input": ["text", "image"], "output": ["text"]},
+     "limit": {"context": 200000, "output": 8192}}}}},
+ "permission": {"edit": "allow", "bash": "allow", "webfetch": "allow"}}
+```
+
+Then, on a privileged host with the native CLIs installed:
+
+```bash
+cd tests && uv run python run_tests.py suites/test_agents.py suites/test_input_images.py suites/test_steering.py -m agents
+```
+
+`build.py` copies each CLI's native binary into the agent image: Claude
+Code's is in the `@anthropic-ai/claude-code-linux-<arch>` npm package (its
+sha256 is in the release manifest at
+`storage.googleapis.com/claude-code-dist-…/claude-code-releases/<version>/manifest.json`);
+`npm i -g @anthropic-ai/claude-code` copies it over `bin/claude.exe` in its
+install script, and where install scripts are skipped (npm 12's default)
+`claude.exe` stays a shell placeholder, which `build.py` reports as no
+native binary. Codex's is in `@openai/codex@<version>-linux-<arch>`
+(`vendor/<triple>/` with `bin/codex`, `bin/codex-code-mode-host`,
+`codex-resources/bwrap`, `codex-path`; the whole directory goes in), and
+OpenCode's in `opencode-linux-<arch>` (`bin/opencode`).
+
+What was re-verified, version by version, is in
+[agent-protocols.md](agent-protocols.md).
 
 ### Guards are mutation-checked
 

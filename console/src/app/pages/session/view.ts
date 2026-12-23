@@ -5,7 +5,7 @@ import { agentOf, briefOf, subagentTree } from "./projection.ts";
 import type { Session, SessionItem, SessionThread, ToolItem } from "./types.ts";
 
 // The adapters whose Runs get a Session tab: the agent adapters.
-export const AGENT_ADAPTERS = new Set(["acp", "opencode", "claude-code", "codex"]);
+export const AGENT_ADAPTERS = new Set(["acp", "opencode", "claude-code", "codex", "agy"]);
 
 export function hasSession(adapter: string | undefined): boolean {
   return AGENT_ADAPTERS.has(adapter ?? "");
@@ -91,7 +91,9 @@ export function subagentFootnote(adapter: string): string | undefined {
 }
 
 export function noSubagentsText(adapter: string): string {
-  return adapter === "acp" ? "The acp adapter doesn't report subagents: ACP shows only the Run's own session." : `The ${adapter} adapter doesn't report subagents.`;
+  if (adapter === "acp") return "The acp adapter doesn't report subagents: ACP shows only the Run's own session.";
+  if (adapter === "agy") return "The agy adapter doesn't report subagents: agy shows a subagent only as its invoke_subagent tool call.";
+  return `The ${adapter} adapter doesn't report subagents.`;
 }
 
 /** Tool calls per name across every thread. */

@@ -751,7 +751,7 @@ func (s *Server) submitRun(ctx context.Context, in *submitRunInput) (*submitRunO
 	if in.ValidateOnly {
 		// Values are never required for a validation: only names and
 		// references (Normalize checked them), as for resume validateOnly.
-		return s.validateSubmit(ctx, p, stored, raw)
+		return s.validateSubmit(ctx, p, stored, raw, registry != nil)
 	}
 	if err := requireSecrets(refs, values); err != nil {
 		return nil, err
@@ -1948,7 +1948,7 @@ func (s *Server) resumeRun(ctx context.Context, in *resumeRunInput) (*resumeOutp
 			}
 			to = &rp
 		}
-		if err := checkChosenHost(ctx, tx, &sp, placeOn); err != nil {
+		if err := checkChosenHost(ctx, tx, id, &sp, placeOn); err != nil {
 			return err
 		}
 		switch {

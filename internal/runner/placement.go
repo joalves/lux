@@ -154,6 +154,9 @@ type placement struct {
 	// published: the artifact ids of lux.artifact records seen, toward
 	// maxPublished. Only the one goroutine handling them uses it.
 	published map[string]bool
+	// registry keeps the registry proxy's scope; nil without the proxy, or
+	// while the shim cannot take one.
+	registry *scopeKeeper
 }
 
 func newPlacement(r *Runner, a proto.Assign, prev *placement) *placement {
@@ -426,6 +429,13 @@ func (p *placement) restoreState() {
 	st.SyncBases = maps.Clone(a.SyncBases)
 	// The container starts with this runner's --shim mounted.
 	st.ShimSyncModes = p.r.shimSyncModes
+	if a.Registry != nil {
+		if p.r.shimRegistry {
+			st.Registry = a.Registry
+		} else {
+			p.r.log.Warn("this runner's --shim lacks "+proto.ShimCapRegistry+": the Run gets no registry proxy", "run", p.runID, "epoch", p.epoch)
+		}
+	}
 	p.mu.Lock()
 	// A reclamation received while waiting for the previous placement.
 	st.ReclaimKillAt = p.reclaimAt
@@ -701,6 +711,7 @@ func (p *placement) run(ctx context.Context) {
 	} else {
 		p.setPhase("running")
 		go p.report(ctx, proto.MsgStatus, p.runningStatus())
+		p.askRegistryScope(proto.AskStart)
 	}
 	// A stop that arrived while starting. A reclamation always goes with
 	// its deadline: never the ordinary stop's hook and grace.
@@ -737,6 +748,9 @@ func (p *placement) supervise(ctx context.Context) {
 	go p.checkServers(checkCtx)
 	liveDone := make(chan struct{})
 	go func() { defer close(liveDone); p.liveSnapshots(liveCtx) }()
+	scopeCtx, stopScope := context.WithCancel(ctx)
+	defer stopScope()
+	go p.keepRegistryScope(scopeCtx)
 
 	ctr := p.container()
 	code, err := p.r.pm.Wait(ctx, ctr)
@@ -745,6 +759,7 @@ func (p *placement) supervise(ctx context.Context) {
 	}
 	stopLive()
 	p.mark("exited")
+	stopScope()
 	// Nothing on the Run's network any more: its rules and stub go (its
 	// bridge, until removed, falls to the fail-closed drop).
 	p.removeNetwork()
@@ -1313,6 +1328,7 @@ func (p *placement) writeShimConfig(ctx context.Context, sp spec.RunSpec, prompt
 	}
 	cfg.InputsDir, cfg.InputsRoot = sp.InputsDir(p.user.Home)
 	cfg.Sync = p.sync
+	cfg.RegistryProxy = p.registryProxy() != nil
 	cfg.DelegateCgroup = sp.Sandbox.NestedContainers && sp.Sandbox.CgroupDelegation
 	// Inner-container defaults need the delegated cgroup: without it inner
 	// engines cannot make cgroups and their containers already sit in the
@@ -1677,6 +1693,8 @@ func (p *placement) tailEvents(ctx context.Context, exited <-chan struct{}) {
 			if json.Unmarshal(ev.Data, &a) == nil {
 				pub <- a
 			}
+		case proto.EvRegistry:
+			p.onRegistryRecord(rec.Time, ev.Data)
 		case proto.EvMemoryOOMKill:
 			p.onOOMKill(ctx, ev.Data)
 		}

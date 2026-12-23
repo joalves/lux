@@ -33,7 +33,7 @@ timeout: 90m
 `
 
 func TestIdleTimeout(t *testing.T) {
-	for _, adapter := range []string{"generic", "acp", "claude-code", "codex", "opencode"} {
+	for _, adapter := range []string{"generic", "acp", "claude-code", "codex", "opencode", "agy"} {
 		for _, duration := range []time.Duration{-time.Second, 0, time.Second, time.Minute, 24 * time.Hour, 24*time.Hour + time.Second} {
 			t.Run(fmt.Sprintf("%s/%s", adapter, duration), func(t *testing.T) {
 				s := RunSpec{Image: Image{Ref: "alpine"}, Workload: Workload{Adapter: adapter, Command: []string{"true"}, IdleTimeout: Duration{duration}}, Volumes: []Volume{{Name: "home", Path: "/home/agent", Kind: "state"}, {Name: "work", Path: "/workspace", Kind: "state"}}}
@@ -222,6 +222,25 @@ func TestAdapterStatePathsMustBeOnStateVolume(t *testing.T) {
 	err := s.Normalize(BuiltinDefaults)
 	if err == nil || !strings.Contains(err.Error(), "/home/agent/.claude") {
 		t.Fatalf("want state path error, got %v", err)
+	}
+}
+
+// agy keeps its conversations in ~/.gemini/antigravity-cli: a spec without
+// it on a state volume is refused; with the home on one it runs `agy acp`.
+func TestAgyAdapter(t *testing.T) {
+	s := RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Adapter: "agy"}}
+	if err := s.Normalize(BuiltinDefaults); err == nil || !strings.Contains(err.Error(), "/home/agent/.gemini/antigravity-cli") {
+		t.Fatalf("want state path error, got %v", err)
+	}
+	s = RunSpec{Image: Image{Ref: "x"}, Workload: Workload{Adapter: "agy"}, Volumes: []Volume{{Name: "home", Path: "/home/agent", Kind: "state"}}}
+	if err := s.Normalize(BuiltinDefaults); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(s.Workload.Command, []string{"agy", "acp"}) {
+		t.Fatalf("command %q", s.Workload.Command)
+	}
+	if st := Adapters["agy"].Steer; st != (Steer{Lands: "next_step"}) {
+		t.Fatalf("steer %+v", st)
 	}
 }
 

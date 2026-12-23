@@ -53,6 +53,10 @@ const (
 	// and epoch-fenced like input. The runner keeps the newest (by Rev)
 	// and reconciles to it.
 	MsgServers = "servers"
+	// MsgRegistryScope is a placement's RegistryScope. It carries a live
+	// credential: unlike MsgServers it is never queued durably, stored in
+	// the database or written to a file by the runner.
+	MsgRegistryScope = "registry.scope"
 	// MsgSync moves a running placement's checkouts to new commits.
 	MsgSync    = "sync"
 	MsgAck     = "ack" // luxd acking a runner report (reply)
@@ -85,6 +89,21 @@ const (
 	// publish), its blob on the host. Acked; Ack.Refused means luxd will
 	// never ask for the blob.
 	MsgArtifactPublished = "artifact.published"
+	// MsgRegistryAsk (a RegistryAsk) asks for a placement's registry scope.
+	// Live only: luxd answers with MsgRegistryScope, or not at all, and the
+	// runner asks again.
+	MsgRegistryAsk = "registry.ask"
+)
+
+type RegistryAsk struct {
+	Reason string `json:"reason"` // AskXxx
+}
+
+const (
+	AskStart   = "start"   // the placement's shim has started
+	AskAdopt   = "adopt"   // a restarted runner re-adopted it, without its scope
+	AskRenew   = "renew"   // its token is close to its expiry
+	AskRefused = "refused" // the registry refused its token: luxd mints anew
 )
 
 type Hello struct {
@@ -450,6 +469,15 @@ type Assign struct {
 	// in-region registry, attached at send time like Secrets (never
 	// stored), only to a runner with CapRegistryMinted.
 	RegistryCredentials []RegistryCredential `json:"registryCredentials,omitempty"`
+	// Registry: the Run has registry.access. Its scope has a token, so it
+	// comes only as a MsgRegistryScope. Only with CapRegistryProxy.
+	Registry *AssignRegistry `json:"registry,omitempty"`
+}
+
+// AssignRegistry is where a Run's registry proxy leads.
+type AssignRegistry struct {
+	Host   string `json:"host"`
+	Region string `json:"region"`
 }
 
 // RegistryCredential is one containers auth.json entry. Registry is the
@@ -464,6 +492,11 @@ type RegistryCredential struct {
 // CapRegistryMinted is the Hello capability of a runner that writes
 // Assign.RegistryCredentials into its auth file.
 const CapRegistryMinted = "registry-minted"
+
+// CapRegistryProxy is the Hello capability of a runner that asks for a
+// placement's registry scope and whose lux-shim serves the registry proxy
+// (ShimCapRegistry). Runs with registry.access are placed only on such.
+const CapRegistryProxy = "registry-proxy"
 
 // SyncRef asks for a repository's checkout to be moved to ref (a branch,
 // tag or sha), fetched through the host's mirror. Mode says when it may

@@ -3,7 +3,9 @@ package proto
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strconv"
+	"time"
 
 	"github.com/marcioapm/lux/internal/spec"
 )
@@ -47,6 +49,9 @@ const (
 	// ShimCapOCIDefaults: the shim has ShimOCIDefaultsCmd, so the runner
 	// may register it as delegated nested Runs' precreate hook.
 	ShimCapOCIDefaults = "oci-defaults-v1"
+	// ShimCapRegistry: the shim knows ShimConfig.RegistryProxy and
+	// ShimRegistry, and writes EvRegistry.
+	ShimCapRegistry = "registry-v1"
 )
 
 // ShimOCIDefaultsCmd is `lux-shim oci-defaults MEMORY CPU_QUOTA CPU_PERIOD`,
@@ -120,6 +125,10 @@ type ShimConfig struct {
 	// (sandbox.cgroupDelegation; docs/podman.md#limits-of-nested-containers).
 	// A shim that cannot falls back to one cgroup and says so once.
 	DelegateCgroup bool `json:"delegateCgroup,omitempty"`
+	// RegistryProxy: the Run has registry.access, so the shim serves the
+	// registry proxy. Its scope, which has a token, comes only in a
+	// ShimRegistry message.
+	RegistryProxy bool `json:"registryProxy,omitempty"`
 }
 
 // AgentResume distinguishes continuing an existing agent session from restoring
@@ -187,6 +196,8 @@ type ShimMsg struct {
 	Servers []ServerSpec `json:"servers,omitempty"`
 	// sync
 	Sync *SyncArgs `json:"sync,omitempty"`
+	// registry
+	Registry *RegistryScope `json:"registry,omitempty"`
 	// replies
 	Error string `json:"error,omitempty"`
 	OK    bool   `json:"ok,omitempty"`
@@ -207,7 +218,52 @@ const (
 	// ShimSync answers EvSyncFallback: Sync holds the retry's repositories
 	// (nil: no retry).
 	ShimSync = "sync"
+	// ShimRegistry gives the registry proxy its scope: Registry holds it.
+	// An error reply means the scope in force, if any, is unchanged.
+	ShimRegistry = "registry"
 )
+
+// RegistryScope is a Run's registry credential and what it covers, for the
+// proxy on spec.RegistryProxyPort. Read and Push are the canonical lists
+// luxd recorded. Printing (%v, %+v, %#v, %s) or slogging a RegistryScope or
+// a ShimMsg hides Token; their JSON has it. Never log another struct, a
+// slice or a raw frame that holds one.
+type RegistryScope struct {
+	Revision   int       `json:"revision"`
+	Host       string    `json:"host"`
+	RepoPrefix string    `json:"repoPrefix"`
+	Region     string    `json:"region"`
+	Read       []string  `json:"read"`
+	Push       []string  `json:"push"`
+	Token      string    `json:"token"`
+	ExpiresAt  time.Time `json:"expiresAt"`
+}
+
+const redactedToken = "[REDACTED]"
+
+// redactedScope has none of RegistryScope's methods, so formatting one
+// does not recurse.
+type redactedScope RegistryScope
+
+func (r RegistryScope) redacted() redactedScope {
+	r.Token = redactedToken
+	return redactedScope(r)
+}
+
+func (r RegistryScope) String() string       { return fmt.Sprintf("%+v", r.redacted()) }
+func (r RegistryScope) GoString() string     { return fmt.Sprintf("%#v", r.redacted()) }
+func (r RegistryScope) LogValue() slog.Value { return slog.AnyValue(r.redacted()) }
+
+// LogValue hides Registry's token: slog's JSON handler marshals a ShimMsg
+// without consulting the LogValuer of a field in it.
+func (m ShimMsg) LogValue() slog.Value {
+	type plain ShimMsg
+	if m.Registry != nil {
+		r := RegistryScope(m.Registry.redacted())
+		m.Registry = &r
+	}
+	return slog.AnyValue(plain(m))
+}
 
 // Event types the shim writes as ch=event records. The runner forwards the
 // lux.* ones to luxd as adapter events; all are visible in the output.
@@ -281,6 +337,10 @@ const (
 	// naming the server: {"phase": "start"|"exit", "gen", "pid"?,
 	// "exitCode"?, "error"?}.
 	EvServer = "lux.server"
+	// EvRegistry: the registry refused the token of the scope with this
+	// revision: {"phase": "refused", "revision"}. At most once per
+	// ShimRegistry accepted, so again if a renewed token is refused too.
+	EvRegistry = "lux.registry"
 )
 
 // MaxCompactionSummary caps lux.compacted's summary, in bytes.

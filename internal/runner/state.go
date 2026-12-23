@@ -69,6 +69,9 @@ type runState struct {
 	// applies a sync's mode. Absent (false) in a state an older runner
 	// wrote: its container's shim is then not known to.
 	ShimSyncModes bool `json:"shimSyncModes,omitempty"`
+	// Registry is where the placement's registry proxy leads, nil without
+	// one. Never its scope, which has a token.
+	Registry *proto.AssignRegistry `json:"registry,omitempty"`
 	// LastExitAt, unix ms, for host-local TTL.
 	LastExitAt int64 `json:"lastExitAt,omitempty"`
 	// LiveSnapshotSec: the assignment's (live snapshots), kept for a
@@ -170,4 +173,6 @@ type egressState struct {
 	Interface    string            `json:"interface"`
 	Gateway      string            `json:"gateway"`
 	Rules        []spec.EgressRule `json:"rules"`
+	// HTTPS: hosts the registry proxy dials, allowed on TCP port 443 only.
+	HTTPS []string `json:"https,omitempty"`
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -664,5 +665,23 @@ func TestOutputSecondWriterKeepsItsOwnLine(t *testing.T) {
 	}
 	if strings.Join(lines, "|") != "hook-ran\n|progress 40%\n" {
 		t.Fatalf("got %q", lines)
+	}
+}
+
+func TestCapabilities(t *testing.T) {
+	var out strings.Builder
+	if code := Capabilities(&out); code != 0 || out.String() != `["reclaim-v1","oci-defaults-v1","registry-v1"]`+"\n" {
+		t.Errorf("%d %s", code, out.String())
+	}
+}
+
+// LUX_REGISTRY names the registry proxy's address, only when there is one.
+func TestRegistryEnv(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		s := newShim(proto.ShimConfig{RunID: "r1", RegistryProxy: on})
+		s.user = &userInfo{}
+		if got := slices.Contains(s.environment(nil), "LUX_REGISTRY=127.0.0.1:40999"); got != on {
+			t.Errorf("proxy %v: LUX_REGISTRY set %v", on, got)
+		}
 	}
 }

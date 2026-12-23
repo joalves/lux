@@ -152,6 +152,8 @@ type Server struct {
 	// registry mints registry pull tokens; nil when [registry]
 	// is not configured.
 	registry *registryMinter
+	// access mints Runs' registry.access tokens; nil without integrations.
+	access *registryAccessMinter
 	// registryPlanFails, if set, fails planRegistryCredentials' reads with
 	// its error (tests).
 	registryPlanFails func() error
@@ -294,6 +296,7 @@ func New(cfg Config, db *store.Store, blobs *blob.Store, log *slog.Logger) *Serv
 		now:         time.Now,
 	}
 	s.registry = newRegistryMinter(cfg.Registry, time.Now)
+	s.access = newRegistryAccessMinter(cfg.Registry.AccessSource, time.Now)
 	s.readPostgres = s.postgresFigures
 	if cfg.ConsoleAuth.Mode == "cloudflare-access" {
 		s.cfAccess = newCFAccess(cfg.ConsoleAuth.CFTeam, cfg.ConsoleAuth.CFAud)
@@ -355,6 +358,7 @@ func redirectConsole(w http.ResponseWriter, r *http.Request) {
 func (s *Server) Run(ctx context.Context) error {
 	// Mints in flight and hold timers end with the server.
 	defer s.registry.close()
+	defer s.access.close()
 	if err := s.initCFTenant(ctx); err != nil {
 		return err
 	}

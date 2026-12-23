@@ -5,7 +5,7 @@ import type { ToolItem } from "./types.ts";
 import { agentColors, briefFor, hasSession, lastActivity, noSubagentsText, toolCounts, toolCutNote, toolSummary, usageText, visible } from "./view.ts";
 
 test("only agent adapters get a Session tab", () => {
-  expect(["acp", "opencode", "claude-code", "codex", "generic", "", undefined].map(hasSession)).toEqual([true, true, true, true, false, false, false]);
+  expect(["acp", "opencode", "claude-code", "codex", "agy", "generic", "", undefined].map(hasSession)).toEqual([true, true, true, true, true, false, false, false]);
 });
 
 test("a folded call's summary is its title, else what its input says it did", () => {

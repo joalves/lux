@@ -7,10 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,10 +30,11 @@ import (
 // interrupt it cancels the turn (session/cancel) first.
 //
 // OpenCode (NewOpenCode) takes input during a turn at the agent's next
-// step: lux sends it through OpenCode's HTTP server (opencode.go), which
-// says when it was read, or else as a second session/prompt, which
-// OpenCode joins to the running loop. Either way the turn ends once, when
-// every prompt of it has resolved.
+// step. On 1.x lux sends it through OpenCode's HTTP server (opencode.go),
+// which says when it was read, or else as a second session/prompt, which
+// OpenCode joins to the running loop. On 2.x it goes as the _session/steering
+// extension request (opencode_v2.go), without a receipt. Either way the
+// turn ends once, when every prompt of it has resolved.
 //
 // Permission requests are answered by policy, since nobody is watching:
 // the first allow_once option (the Run is already sandboxed; its limits are
@@ -53,6 +58,30 @@ type ACP struct {
 	images bool
 	inputs inputLedger
 
+	// agy: the Antigravity CLI (NewAgy). A second session/prompt during a
+	// turn joins it, and the turn's result is its newest prompt's.
+	agy bool
+	// sent numbers the session/prompts of the running turn (agy);
+	// endSeq is the number of the one whose result turnEnd holds. Only
+	// agySend numbers and writes agy's prompts, so agy gets them in the
+	// order they are numbered; agyWriteMu (taken before mu) keeps a
+	// session/cancel from being written between the two.
+	sent, endSeq int
+	agyWriteMu   sync.Mutex
+	// stepIDs: step ids seen in the running agy turn (agyStep); stepOpen:
+	// whether its newest step is still open (no tool call of it has
+	// finished); joined: steers sent into the turn since its newest step
+	// began (agyCarry), and joinedBytes their inputSize, counted with the
+	// queue against the pending limits.
+	stepIDs     map[string]bool
+	stepOpen    bool
+	joined      []proto.Input
+	joinedBytes int
+	// cancelling: a session/cancel was sent to the running agy turn; until
+	// the next turn starts, input waits in the queue (behind an interrupt's
+	// own) rather than joining the turn agy is cancelling.
+	cancelling bool
+
 	// OpenCode only. bus: OpenCode's server, followed for activity; lux
 	// steers through it and reads receipts from it only when lux built the
 	// command (steerBus). ocUser, ocPassword: its Basic auth, from the
@@ -60,6 +89,9 @@ type ACP struct {
 	opencode           bool
 	bus                *opencodeBus
 	ocUser, ocPassword string
+	// ocPaths: the workload environment's PATH values, in order
+	// (WorkloadEnv), which the shim resolves the command's argv[0] with.
+	ocPaths []string
 	// inflight: session/prompt calls of the running turn not yet
 	// resolved; the turn ends when it drops to 0. turnEnd is the
 	// turn-starting prompt's result, which acp.turn_end reports (joined
@@ -87,9 +119,9 @@ type ACP struct {
 	// cancelGen counts the session/cancels sent.
 	cancelGen int
 	// steers: inputs for the running turn, in the order they came, which
-	// steerLoop delivers; steerKick wakes it. steerBytes: their size (text
-	// and image data, inputSize), bounded with their count
-	// (maxPendingSteers).
+	// steerLoop delivers; steerKick wakes it (agy: wakes agySend).
+	// steerBytes: their size (text and image data, inputSize), bounded with
+	// their count (maxPendingSteers).
 	steers     []proto.Input
 	steerBytes int
 	steerKick  chan struct{}
@@ -153,6 +185,46 @@ type ACP struct {
 	// permission request.
 	kids              *ocChildren
 	permissionTimeout time.Duration
+
+	// v2: OpenCode 2 or later answered initialize (agentInfo.version).
+	// Its `acp` runs a private server lux cannot reach, so there is no
+	// bus; it takes steers natively (_session/steering: read at the next
+	// step, no receipt) and reports compactions with their summary over
+	// ACP (opencode_v2.go). injected: steers it took during the running
+	// turn. flush: steers it may hold unread with no turn to read them (the
+	// turn was cancelled, or ended as the steer came): the next turn starts
+	// now, with an empty prompt, unless an input is queued to carry them.
+	// ended: the running turn's result is in (endTurn has begun); a steer
+	// OpenCode takes from then on is for the next turn.
+	v2       bool
+	injected int
+	flush    bool
+	ended    bool
+	// v2Step: what the Run's session updates show of its steps (stepSeen),
+	// so that steers OpenCode 2 took are known read once a step starts
+	// after the last of them.
+	v2Step v2Steps
+	// turnN numbers lux's turns (under mu); resultRead is the number of
+	// the latest whose session/prompt result readLoop has read, in the
+	// order of OpenCode's output. steering: _session/steering requests in
+	// flight (under mu); a turn ending meanwhile does not report idle, as
+	// each starts the next turn unless it joins the running one.
+	turnN      uint64
+	resultRead atomic.Uint64
+	steering   int
+	// promptReadHook (tests) runs once a turn's session/prompt result is
+	// handed over, before it is handled.
+	promptReadHook func()
+	// idleOwed: a turn ended with a steer in flight and did not report
+	// idle; the steer reports it if it starts no turn.
+	idleOwed bool
+}
+
+// promptRead runs the promptReadHook of tests.
+func (a *ACP) promptRead() {
+	if a.promptReadHook != nil {
+		a.promptReadHook()
+	}
 }
 
 func NewACP() *ACP { return &ACP{ready: make(chan struct{})} }
@@ -226,8 +298,70 @@ func (a *ACP) Command(cfg proto.ShimConfig) ([]string, error) {
 		return argv, nil
 	}
 	a.bus = newOpencodeBus(port, workdir(cfg))
-	return append(slices.Clone(argv), "--port", strconv.Itoa(port), "--hostname", "127.0.0.1"), nil
+	// Without a shell to ask the CLI its version, or a CLI the shim cannot
+	// find (its start fails, naming it), it is run as 1.x was, as before.
+	if fi, err := os.Stat(binSh); err != nil || fi.IsDir() || !a.resolvable(argv[0]) {
+		return append(slices.Clone(argv), "--port", strconv.Itoa(port), "--hostname", "127.0.0.1"), nil
+	}
+	return versionSwitch(argv, port), nil
 }
+
+// binSh is the shell versionSwitch runs (a variable for tests).
+var binSh = "/bin/sh"
+
+// resolvable reports whether the shim finds an executable for name: a
+// path as it is, a bare name on the workload's PATH (ocPaths) or, as the
+// shim falls back to, its own.
+func (a *ACP) resolvable(name string) bool {
+	exe := func(p string) bool {
+		fi, err := os.Stat(p)
+		return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
+	}
+	if strings.Contains(name, "/") {
+		return exe(name)
+	}
+	for _, path := range a.ocPaths {
+		for _, dir := range filepath.SplitList(path) {
+			if exe(filepath.Join(dir, name)) {
+				return true
+			}
+		}
+	}
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+// versionSwitch is argv run so that the workload process itself asks the
+// CLI its version first (`<argv> --version`, stdin closed) and adds
+// `--port <port> --hostname 127.0.0.1` only below OpenCode 2: 1.x serves
+// its HTTP API from `acp` with them; 2.x refuses them (`Unrecognized flag:
+// --port in command opencode acp`, exit 1) and always runs a private
+// server of its own. 1.x prints "1.19.6", 2.x "opencode v2.6.4"; anything
+// else (no answer, no number) keeps the flags, as before. The probe writes
+// its answer to a file of its own under $TMPDIR (a pipe would wait for
+// anything the probe left holding it), and a watchdog kills a probe that
+// has not answered in versionProbeSecs: then the flags are kept too. The
+// watchdog is stopped and waited for before the exec; its sleep is killed
+// with KILL, since a TERM between its fork and exec can be lost to the
+// shell's own handler. Without sleep there is no bound. A stop inside the
+// probe window leaves the temp file behind: a later start with the same
+// pid then keeps the 1.x flags. sh then execs the agent: the same process,
+// user, environment and cgroup. The adapter learns which it got from
+// initialize (agentInfo.version).
+func versionSwitch(argv []string, port int) []string {
+	script := `v= f=${TMPDIR:-/tmp}/lux-opencode-version.$$; ` +
+		`if (umask 077; set -C; : >"$f") 2>/dev/null; then ` +
+		`"$@" --version >"$f" 2>/dev/null </dev/null & p=$!; ` +
+		`(trap 'kill -9 $! 2>/dev/null; exit 0' TERM; sleep ` + strconv.Itoa(versionProbeSecs) + ` & wait $! && kill -9 $p 2>/dev/null) >/dev/null 2>&1 </dev/null & w=$!; ` +
+		`wait $p 2>/dev/null; kill $w 2>/dev/null; wait $w 2>/dev/null; ` +
+		`read -r v <"$f"; rm -f "$f"; fi; ` +
+		`v=${v#opencode }; v=${v#v}; ` +
+		`case ${v%%.*} in ""|*[!0-9]*|0|1) exec "$@" --port ` + strconv.Itoa(port) + ` --hostname 127.0.0.1 ;; esac; exec "$@"`
+	return append([]string{"/bin/sh", "-c", script, "opencode"}, argv...)
+}
+
+// versionProbeSecs bounds `<argv> --version` (versionSwitch).
+var versionProbeSecs = 10
 
 // ownPort is the value of a command's last --port N or --port=N argument,
 // if it is a TCP port. A last --port with no value or a bad one is no port:
@@ -265,10 +399,12 @@ func (a *ACP) WorkloadEnv(env []string) {
 	if !a.opencode {
 		return
 	}
-	a.ocUser, a.ocPassword = ocDefaultUser, ""
+	a.ocUser, a.ocPassword, a.ocPaths = ocDefaultUser, "", nil
 	for _, kv := range env {
 		k, v, _ := strings.Cut(kv, "=")
 		switch k {
+		case "PATH":
+			a.ocPaths = append(a.ocPaths, v)
 		case ocPasswordEnv:
 			a.ocPassword = v
 		case ocUsernameEnv:
@@ -313,20 +449,10 @@ func (a *ACP) Run(ctx context.Context, p *Process, cfg proto.ShimConfig, sink Si
 	if a.opencode {
 		a.spawn(func() { a.steerLoop(ctx) })
 	}
-	if a.bus != nil {
-		a.bg.Add(1)
-		go func() {
-			defer a.bg.Done()
-			err := a.bus.follow(ctx, a.onBus, func() {
-				a.streamUp()
-				a.settle()
-			}, a.streamDown)
-			if err != nil {
-				a.observerGaveUp(err)
-			}
-		}()
+	if a.agy {
+		a.spawn(func() { a.agySend(ctx) })
 	}
-	err := a.handshake(cfg)
+	err := a.handshake(ctx, cfg)
 	cfg.PromptAttachments = nil // a.queue holds them while they are needed
 	if err != nil {
 		sink.Event(proto.EvWarning, map[string]any{"message": "acp: " + err.Error()})
@@ -339,12 +465,20 @@ func (a *ACP) Run(ctx context.Context, p *Process, cfg proto.ShimConfig, sink Si
 	return err
 }
 
-func (a *ACP) handshake(cfg proto.ShimConfig) error {
+func (a *ACP) handshake(ctx context.Context, cfg proto.ShimConfig) error {
+	caps := map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false}
+	if a.opencode {
+		// OpenCode 2: compaction updates with their summary, and child
+		// sessions on their own notification rather than mixed into the
+		// parent's updates (opencode_v2.go). 1.x ignores both (1.19.6).
+		caps["session"] = map[string]any{"compaction": map[string]any{}}
+		caps["_meta"] = map[string]any{ocChildUpdatesMeta: true}
+	}
 	res, err := a.rpc.call("initialize", map[string]any{
 		"protocolVersion": 1,
 		// Terminal and file-system access stay inside the agent: lux does
 		// not proxy them.
-		"clientCapabilities": map[string]any{"fs": map[string]bool{"readTextFile": false, "writeTextFile": false}, "terminal": false},
+		"clientCapabilities": caps,
 		"clientInfo":         map[string]string{"name": "lux", "version": "1"},
 	})
 	if err != nil {
@@ -360,13 +494,26 @@ func (a *ACP) handshake(cfg proto.ShimConfig) error {
 				Image bool `json:"image"`
 			} `json:"promptCapabilities"`
 		} `json:"agentCapabilities"`
+		AgentInfo struct {
+			Version string `json:"version"`
+		} `json:"agentInfo"`
 	}
 	_ = json.Unmarshal(res, &init)
 	a.mu.Lock()
 	a.images = init.AgentCapabilities.PromptCapabilities.Image
 	a.mu.Unlock()
+	if a.opencode && opencodeMajor(init.AgentInfo.Version) >= 2 {
+		a.becomeV2()
+	}
+	a.followBus(ctx)
 	cwd := workdir(cfg)
 	mcp := acpMCPServers(cfg.MCP)
+	if a.agy {
+		// agy stores the mcpServers of session/new in its conversation,
+		// header values too: they go in a file on the secrets tmpfs
+		// instead (Agy.CredentialFiles).
+		mcp = []any{}
+	}
 	if len(mcp) > 0 && !init.AgentCapabilities.MCPCapabilities.HTTP {
 		// ACP lets a client send only transports the agent advertises.
 		a.sink.Event(proto.EvWarning, map[string]any{"message": "the agent does not support HTTP MCP servers: workload.mcpServers are not given to it"})
@@ -403,6 +550,26 @@ func (a *ACP) handshake(cfg proto.ShimConfig) error {
 	return nil
 }
 
+// followBus follows OpenCode's server, if there is one, for the rest of
+// the Run: started once initialize has said which OpenCode runs (2.x has
+// none lux can reach), before the session is opened.
+func (a *ACP) followBus(ctx context.Context) {
+	if a.bus == nil {
+		return
+	}
+	a.bg.Add(1)
+	go func() {
+		defer a.bg.Done()
+		err := a.bus.follow(ctx, a.onBus, func() {
+			a.streamUp()
+			a.settle()
+		}, a.streamDown)
+		if err != nil {
+			a.observerGaveUp(err)
+		}
+	}()
+}
+
 // acpMCPServers are the servers as ACP HTTP McpServer entries.
 func acpMCPServers(servers []proto.MCPServer) []any {
 	out := []any{}
@@ -435,7 +602,15 @@ func (a *ACP) setSession(id string) {
 }
 
 // drain sends the next queued input as a prompt, if the agent is idle.
+// agy's prompts are sent by agySend: drain wakes it.
 func (a *ACP) drain() {
+	if a.agy {
+		select {
+		case a.steerKick <- struct{}{}:
+		default:
+		}
+		return
+	}
 	a.mu.Lock()
 	select {
 	case <-a.ready:
@@ -443,10 +618,20 @@ func (a *ACP) drain() {
 		a.mu.Unlock()
 		return
 	}
-	if a.busy || len(a.queue) == 0 || a.stopped {
+	if a.busy || a.stopped {
 		a.mu.Unlock()
 		return
 	}
+	if len(a.queue) == 0 {
+		if a.flush {
+			a.flushTurn()
+			return
+		}
+		a.mu.Unlock()
+		return
+	}
+	// Steers OpenCode 2 holds unread are read with this prompt.
+	a.flush, a.ended = false, false
 	in := a.queue[0]
 	a.queue[0] = proto.Input{}
 	a.queue = a.queue[1:]
@@ -463,15 +648,16 @@ func (a *ACP) drain() {
 		}
 		return
 	}
-	a.busy, a.inflight, a.turnEnd = true, 1, nil
-	session := a.session
+	a.busy, a.inflight, a.turnEnd, a.idleOwed = true, 1, nil, false
+	a.turnN++
+	session, read := a.session, a.readResult(a.turnN)
 	a.mu.Unlock()
 
 	a.activity(false)
-	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	wait, err := a.rpc.startRead("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)}, read)
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
-		a.promptDone(nil, err, true)
+		a.promptDone(nil, err, true, 1)
 		return
 	}
 	// A prompt that starts a turn is read by its first step; lux has no
@@ -483,8 +669,114 @@ func (a *ACP) drain() {
 	a.inputs.accept(a.sink, in, Delivery{Lands: lands}, "")
 	a.spawn(func() {
 		res, err := wait()
-		a.promptDone(res, err, true)
+		a.promptRead()
+		a.promptDone(res, err, true, 1)
 	})
+}
+
+// readResult notes, as readLoop reads it, that turn n's session/prompt
+// result is in (resultRead): a steer OpenCode 2 takes after that is for
+// the next turn.
+func (a *ACP) readResult(n uint64) func() {
+	return func() { a.resultRead.Store(n) }
+}
+
+// flushTurn starts a turn with an empty prompt, for steers OpenCode 2
+// holds unread with no input queued to carry them: OpenCode reads them
+// with it. No input of the Run's is its; the turn ends as any other. Under
+// a.mu, which it releases.
+func (a *ACP) flushTurn() {
+	a.flush, a.ended = false, false
+	a.busy, a.inflight, a.turnEnd, a.idleOwed = true, 1, nil, false
+	a.turnN++
+	session, read := a.session, a.readResult(a.turnN)
+	a.mu.Unlock()
+	a.activity(false)
+	wait, err := a.rpc.startRead("session/prompt", map[string]any{"sessionId": session, "prompt": []any{}}, read)
+	if err != nil {
+		a.promptDone(nil, err, true, 1)
+		return
+	}
+	a.spawn(func() {
+		res, err := wait()
+		a.promptRead()
+		a.promptDone(res, err, true, 1)
+	})
+}
+
+// agySend sends agy's queue, one prompt at a time in the order the inputs
+// came, until the Run ends: the first while agy is idle starts a turn, and
+// the rest join it as steers while a prompt of it is in flight and no
+// session/cancel was sent to it (otherwise they wait for the next turn).
+// Numbering a prompt and writing it happen here only, so agy gets them in
+// the order they are numbered, and Deliver never waits on agy's stdin.
+// agyWriteMu is held from taking an input to writing it, so a
+// session/cancel is not written between them.
+func (a *ACP) agySend(ctx context.Context) {
+	for ctx.Err() == nil {
+		if !a.agySendOne() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.steerKick:
+			}
+		}
+	}
+}
+
+// agySendOne sends the input first in the queue, if agy can take it now:
+// it reports whether it took one.
+func (a *ACP) agySendOne() bool {
+	a.agyWriteMu.Lock()
+	defer a.agyWriteMu.Unlock()
+	a.mu.Lock()
+	start := !a.busy
+	if !a.handshakeDone() || len(a.queue) == 0 || a.stopped ||
+		(!start && (a.inflight == 0 || a.cancelling)) {
+		a.mu.Unlock()
+		return false
+	}
+	in := a.queue[0]
+	a.queue[0] = proto.Input{}
+	a.queue = a.queue[1:]
+	a.queueBytes -= inputSize(in)
+	if len(in.Attachments) > 0 && !a.images {
+		// Known only since initialize: the input fails, the next is sent.
+		a.mu.Unlock()
+		a.inputs.fail(a.sink, in, errNoImages)
+		return true
+	}
+	if start {
+		a.busy, a.inflight, a.turnEnd = true, 1, nil
+		a.sent, a.endSeq = 1, 0
+		a.stepIDs, a.joined, a.joinedBytes, a.stepOpen = nil, nil, 0, false
+		a.cancelling = false
+	} else {
+		a.inflight++
+		a.sent++
+		a.joined = append(a.joined, in)
+		a.joinedBytes += inputSize(in)
+	}
+	seq, session := a.sent, a.session
+	a.mu.Unlock()
+
+	if start {
+		a.activity(false)
+	}
+	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
+	if err != nil {
+		a.inputs.fail(a.sink, in, err)
+		a.promptDone(nil, err, start, seq)
+		return true
+	}
+	// Read at agy's next model step (the first, for a prompt that starts
+	// the turn); no receipt.
+	a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextStep}, "")
+	a.spawn(func() {
+		res, err := wait()
+		a.promptDone(res, err, start, seq)
+	})
+	return true
 }
 
 // spawn runs f on a goroutine Run joins before it returns; none once Run
@@ -505,8 +797,13 @@ func (a *ACP) spawn(f func()) bool {
 
 // promptDone is a session/prompt of the running turn resolving; the last
 // one ends the turn. first: the prompt that started the turn, whose result
-// the turn's acp.turn_end carries.
-func (a *ACP) promptDone(res json.RawMessage, err error, first bool) {
+// the turn's acp.turn_end carries. agy is the other way round: it answers
+// a prompt end_turn as soon as a newer one joins its turn, and only the
+// newest when the turn ends, with the turn's stop reason (cancelled after
+// an interrupt) and usage; so the turn's result is that of the prompt sent
+// last (seq, the order they were sent in), whatever order lux reads the
+// answers in.
+func (a *ACP) promptDone(res json.RawMessage, err error, first bool, seq int) {
 	var pr struct {
 		StopReason string          `json:"stopReason"`
 		Usage      json.RawMessage `json:"usage"`
@@ -518,7 +815,12 @@ func (a *ACP) promptDone(res json.RawMessage, err error, first bool) {
 	}
 	a.mu.Lock()
 	a.inflight--
-	if first || a.turnEnd == nil {
+	switch {
+	case a.agy:
+		if seq > a.endSeq || a.turnEnd == nil {
+			a.turnEnd, a.endSeq = data, seq
+		}
+	case first || a.turnEnd == nil:
 		a.turnEnd = data
 	}
 	if a.inflight > 0 {
@@ -573,6 +875,9 @@ func (a *ACP) runCtx() context.Context {
 // not returned, or one not known read, holds its turn end (endHeld) and is
 // settled: that steer may run in a loop after this one.
 func (a *ACP) endTurn(data map[string]any) {
+	if a.isV2() {
+		a.v2TurnEnded(data)
+	}
 	if a.steerBus() != nil {
 		a.receipts(a.runCtx())
 		a.mu.Lock()
@@ -587,7 +892,13 @@ func (a *ACP) endTurn(data map[string]any) {
 	a.reportTurnEnd(data)
 	a.mu.Lock()
 	a.busy = false
-	idle := len(a.queue) == 0
+	if a.agy {
+		a.agyCarry(data)
+	}
+	// A steer OpenCode 2 is answering starts the next turn unless it
+	// joined this one (steerV2): idle waits for it.
+	idle := len(a.queue) == 0 && !a.flush && a.steering == 0
+	a.idleOwed = !idle && a.steering > 0
 	a.mu.Unlock()
 	if idle {
 		a.activity(true)
@@ -937,6 +1248,10 @@ func (a *ACP) steer(in proto.Input) {
 		a.queueInput(in)
 		return
 	}
+	if a.isV2() {
+		a.steerV2(session, in)
+		return
+	}
 	if a.steerBus() != nil {
 		if a.bus.waitConnected(ctx, 5*time.Second) {
 			a.steerHTTP(ctx, session, in)
@@ -1025,13 +1340,13 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 	wait, err := a.rpc.start("session/prompt", map[string]any{"sessionId": session, "prompt": inputContent(dialectACP, in)})
 	if err != nil {
 		a.inputs.fail(a.sink, in, err)
-		a.promptDone(nil, err, false)
+		a.promptDone(nil, err, false, 0)
 		return
 	}
 	a.inputs.accept(a.sink, in, Delivery{Lands: LandsNextStep}, "")
 	a.spawn(func() {
 		res, err := wait()
-		a.promptDone(res, err, false)
+		a.promptDone(res, err, false, 0)
 	})
 }
 
@@ -1039,10 +1354,15 @@ func (a *ACP) steerACP(session string, in proto.Input) {
 func (a *ACP) queueInput(in proto.Input) {
 	a.inputs.forget(in.RequestID)
 	a.mu.Lock()
-	a.queue = append(a.queue, in)
-	a.queueBytes += inputSize(in)
+	a.queueLocked(in)
 	a.mu.Unlock()
 	a.drain()
+}
+
+// queueLocked appends input to the queue. Under a.mu.
+func (a *ACP) queueLocked(in proto.Input) {
+	a.queue = append(a.queue, in)
+	a.queueBytes += inputSize(in)
 }
 
 // onBus follows OpenCode's bus: an assistant step answering a steer lux
@@ -1322,12 +1642,21 @@ func (a *ACP) handleNotification(m rpcMsg) {
 			Type string `json:"type"`
 			Text string `json:"text"`
 		} `json:"content"`
+		// agy's step id (chunks) and tool call status (agyStep).
+		MessageID string `json:"messageId"`
+		Status    string `json:"status"`
 	}
 	_ = json.Unmarshal(p.Update, &u)
+	if a.isV2() {
+		a.v2Update(p.SessionID, u.Kind, p.Update)
+	}
 	// The agent's reply text is also written to stdout, so `lux logs`
 	// reads like a conversation without an event viewer.
 	a.mu.Lock()
 	loading := a.loading
+	if a.agy && !loading && a.busy {
+		a.agyStep(u.Kind, u.MessageID, u.Status)
+	}
 	a.mu.Unlock()
 	if u.Kind == "agent_message_chunk" && u.Content.Type == "text" && !loading && u.Content.Text != "" {
 		a.sink.Stdout([]byte(u.Content.Text))
@@ -1343,6 +1672,10 @@ func (a *ACP) handleNotification(m rpcMsg) {
 		return
 	}
 	a.sink.Event("acp."+u.Kind, json.RawMessage(p.Update))
+	// lux.compacted follows the relayed update that completes it.
+	if u.Kind == "compaction_update" && a.isV2() {
+		a.v2Compaction(p.SessionID, p.Update)
+	}
 }
 
 // userImageMeta is a user_message_chunk image block (session/load replays
@@ -1392,6 +1725,11 @@ func (a *ACP) handleRequest(m rpcMsg) {
 }
 
 func (a *ACP) Deliver(in proto.Input) {
+	if a.agy && in.Interrupt {
+		// No session/cancel between agySend taking a prompt and writing it.
+		a.agyWriteMu.Lock()
+		defer a.agyWriteMu.Unlock()
+	}
 	a.mu.Lock()
 	steerHTTPPath := a.opencode && a.busy && !a.busTurn && !a.stopped && !a.closed && !in.Interrupt && in.HasContent()
 	// An input bound for session/prompt is refused before anything is
@@ -1404,7 +1742,14 @@ func (a *ACP) Deliver(in proto.Input) {
 		return
 	}
 	// Past the queue's budget: refused before an interrupt cancels anything.
-	if !steerHTTPPath && in.HasContent() && a.queueBytes+inputSize(in) > maxPendingSteerBytes {
+	// agy: with the steers of the turn that may still be sent again, by
+	// count too.
+	pending := a.queueBytes
+	if a.agy {
+		pending += a.joinedBytes
+	}
+	if !steerHTTPPath && in.HasContent() && (pending+inputSize(in) > maxPendingSteerBytes ||
+		a.agy && len(a.queue)+len(a.joined) >= maxPendingSteers) {
 		a.mu.Unlock()
 		a.inputs.fail(a.sink, in, errors.New(errPendingSteersLimit))
 		return
@@ -1419,6 +1764,7 @@ func (a *ACP) Deliver(in proto.Input) {
 		}
 		session := a.session
 		a.cancelGen++
+		a.cancelling = a.agy
 		a.mu.Unlock()
 		err := a.rpc.notify("session/cancel", map[string]any{"sessionId": session})
 		if !in.HasContent() {
@@ -1462,10 +1808,15 @@ func (a *ACP) handshakeDone() bool {
 }
 
 func (a *ACP) Interrupt() error {
+	if a.agy {
+		a.agyWriteMu.Lock()
+		defer a.agyWriteMu.Unlock()
+	}
 	a.mu.Lock()
 	session, busy := a.session, a.busy
 	if busy {
 		a.cancelGen++
+		a.cancelling = a.agy
 	}
 	a.mu.Unlock()
 	if !busy {
@@ -1483,4 +1834,55 @@ func (a *ACP) Stop() error {
 	a.mu.Unlock()
 	a.rpc.lw.close()
 	return nil
+}
+
+// agyStep detects a model step beginning from a session/update of the
+// running turn: a message or thought chunk under a step id not seen in the
+// turn, or a tool call while no step is open (a step that streamed nothing
+// before it). A step is open from its beginning until one of its tool calls
+// completes or fails (agy runs the tool, then begins the next step); its own
+// tool calls are not new steps. kind, messageID, status: the update's
+// sessionUpdate, messageId and status. Under a.mu.
+func (a *ACP) agyStep(kind, messageID, status string) {
+	switch kind {
+	case "agent_message_chunk", "agent_thought_chunk":
+		if a.stepIDs == nil {
+			a.stepIDs = map[string]bool{}
+		}
+		if !a.stepIDs[messageID] {
+			a.stepIDs[messageID] = true
+			a.agyStepBegins()
+		}
+	case "tool_call":
+		if !a.stepOpen {
+			a.agyStepBegins()
+		}
+	case "tool_call_update":
+		if status == "completed" || status == "failed" {
+			a.stepOpen = false
+		}
+	}
+}
+
+// agyStepBegins marks a model step open and drops the steers sent before it:
+// it may read them, so none of them is sent again (agyCarry). Under a.mu.
+func (a *ACP) agyStepBegins() {
+	a.stepOpen = true
+	clear(a.joined)
+	a.joined, a.joinedBytes = a.joined[:0], 0
+}
+
+// agyCarry: an agy turn ended cancelled keeps the steers sent into it that
+// no model step read in its conversation, unanswered, and does nothing more
+// with them. Those still in joined (no step began after them: certainly
+// unread) start the next turn: sent again, in the order they came, under
+// the same request ids, before anything queued. Under a.mu.
+func (a *ACP) agyCarry(end map[string]any) {
+	joined, joinedBytes := a.joined, a.joinedBytes
+	a.joined, a.joinedBytes, a.stepIDs = nil, 0, nil
+	if end["stopReason"] != "cancelled" || a.stopped || len(joined) == 0 {
+		return
+	}
+	a.queueBytes += joinedBytes
+	a.queue = append(joined, a.queue...)
 }

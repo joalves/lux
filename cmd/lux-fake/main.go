@@ -5,6 +5,10 @@
 //	lux-fake [--no-mcp-http]                   ACP (JSON-RPC over stdio);
 //	                                           --no-mcp-http: without the
 //	                                           HTTP MCP capability
+//	lux-fake acp --opencode2                   ACP as OpenCode 2 speaks it
+//	                                           (opencode2.go)
+//	lux-fake acp --agy                         ACP as the Antigravity CLI
+//	                                           speaks it (agy.go)
 //	lux-fake -p --input-format stream-json …   Claude Code's stream-json
 //	lux-fake app-server                        Codex's app-server
 //	lux-fake plain                             a line-oriented generic workload
@@ -69,6 +73,8 @@ import (
 
 func main() {
 	switch {
+	case slices.Contains(os.Args, "--version"):
+		fmt.Println(fakeVersion())
 	case len(os.Args) > 1 && os.Args[1] == "plain":
 		plain()
 	case len(os.Args) > 1 && os.Args[1] == "serve":
@@ -131,6 +137,10 @@ type agent struct {
 	carry             []prompt
 	// dropped reports the steers a cancelled turn never read.
 	dropped func([]prompt)
+	// keepUnread: a cancelled turn's unread steers stay queued and start
+	// the next turn (Claude Code 2.1.353 lists them in the interrupt's
+	// still_queued) instead of being dropped.
+	keepUnread bool
 	// mcp: the MCP servers the client gave, by name. tool reports a tool
 	// call in the protocol's own events: started (result and err empty),
 	// then done.
@@ -267,13 +277,18 @@ func (a *agent) say(s string) {
 
 // startTurn marks a turn running and returns its cancel channel, or false
 // if one is already running.
-func (a *agent) startTurn() (chan struct{}, bool) {
+func (a *agent) startTurn() (chan struct{}, bool) { return a.startTurnThen(func() {}) }
+
+// startTurnThen is startTurn, calling then under the same lock if the turn
+// starts.
+func (a *agent) startTurnThen(then func()) (chan struct{}, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.cancel != nil {
 		return nil, false
 	}
 	a.cancel = make(chan struct{})
+	then()
 	return a.cancel, true
 }
 
@@ -345,9 +360,14 @@ func (a *agent) runTurn(first prompt, c chan struct{}) (cancelled bool) {
 		cancelled = a.runSteers(c)
 	}
 	// Steers accepted into a cancelled turn are dropped unread, as Codex
-	// and OpenCode drop them (Claude Code reports them cancelled).
+	// and OpenCode drop them (Claude Code before 2.1.353 reports them
+	// cancelled: LUX_FAKE_CLAUDE_CANCEL_QUEUED), or kept for the next turn
+	// (keepUnread).
 	a.mu.Lock()
 	dropped := a.steer
+	if a.keepUnread {
+		a.carry, dropped = append(a.carry, dropped...), nil
+	}
 	a.steer, a.cancel = nil, nil
 	a.mu.Unlock()
 	if a.dropped != nil {
@@ -571,15 +591,23 @@ type rpcMsg struct {
 // step, and every prompt of the turn gets its result when the turn ends.
 // With --port it also serves OpenCode's HTTP server (opencode.go).
 func acp() {
+	refuseServerFlags()
+	v2 := slices.Contains(os.Args, "--opencode2")
 	a := newAgent()
 	oc := &opencodeServer{a: a}
+	// OpenCode 2: steers a cancelled turn left unread (held), read with
+	// the next prompt; standard: the client asked for compaction updates.
+	var held []prompt
+	standard := false
+	ag := &agyMode{on: slices.Contains(os.Args, "--agy")}
 	var pmu sync.Mutex
 	pending := map[string]chan json.RawMessage{}
 	nextID := 0
 	rpc := func(v map[string]any) { v["jsonrpc"] = "2.0"; a.send(v) }
 	update := func(kind, text string) {
-		rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session,
-			"update": map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": text}}}})
+		u := map[string]any{"sessionUpdate": kind, "content": map[string]string{"type": "text", "text": text}}
+		ag.tag(u)
+		rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session, "update": u}})
 	}
 	a.emit = func(s string) {
 		for len(s) > 4 {
@@ -622,6 +650,10 @@ func acp() {
 	// in_progress update naming the command, then completed (or failed)
 	// with its output (opencode-acp-legacy-1).
 	a.shell = func(c shellCall) {
+		if ag.on {
+			ag.shell(rpc, a.session, c)
+			return
+		}
 		up := func(u map[string]any) {
 			u["toolCallId"] = c.ID
 			rpc(map[string]any{"method": "session/update", "params": map[string]any{"sessionId": a.session, "update": u}})
@@ -653,17 +685,46 @@ func acp() {
 	a.readAll = func(ps []prompt) {
 		if len(ps) > 0 {
 			oc.step(ps[len(ps)-1].id)
+			// agy: a new model step reads them.
+			ag.step(func(text string) { update("agent_thought_chunk", text) })
+		}
+	}
+	if ag.on {
+		// agy keeps the steers a cancelled turn never read in its
+		// conversation, and runs none of them.
+		a.dropped = func(ps []prompt) {
+			for _, p := range ps {
+				a.recordUser(p)
+			}
 		}
 	}
 	// runLoop runs a loop for its first prompt and any joined to it, then
 	// answers every prompt of it with the same result.
 	runLoop := func(first prompt, ids []json.RawMessage) {
-		c, ok := a.startTurn()
+		// agy: the turn's newest prompt is its first, until one joins.
+		// (OpenCode's prompt_async starts a turn with no ids.)
+		first1 := func() {
+			if ag.on && len(ids) > 0 {
+				ag.last = ids[0]
+			}
+		}
+		c, ok := a.startTurnThen(first1)
 		for !ok {
 			// A loop is ending; the prompt starts the next one.
 			time.Sleep(20 * time.Millisecond)
-			c, ok = a.startTurn()
+			c, ok = a.startTurnThen(first1)
 		}
+		if v2 {
+			// Steers held from a cancelled turn are read first, then the
+			// prompt, at the turn's first step.
+			a.mu.Lock()
+			if len(held) > 0 {
+				order := append(append(held, first), a.steer...)
+				first, a.steer, held = order[0], order[1:], nil
+			}
+			a.mu.Unlock()
+		}
+		ag.step(func(text string) { update("agent_thought_chunk", text) })
 		oc.status(true)
 		stop := "end_turn"
 		if a.runTurn(first, c) {
@@ -672,6 +733,10 @@ func acp() {
 		a.mu.Lock()
 		ids = append(ids, waiters...)
 		waiters = nil
+		if ag.on {
+			// agy answered the others as each newer one joined.
+			ids = []json.RawMessage{ag.last}
+		}
 		a.mu.Unlock()
 		oc.status(false)
 		for _, id := range ids {
@@ -684,6 +749,20 @@ func acp() {
 		// OpenCode reports a compaction and its subagents only on its bus.
 		a.compact = oc.compact
 		a.subagent = oc.subagent
+	}
+	// replayCompaction: how session/load replays a compaction (OpenCode 2).
+	var replayCompaction func(summary string)
+	if v2 {
+		replayCompaction = v2Compact(a, func() bool { return standard }, rpc)
+		a.compact = func(summary string) {
+			a.recordEntry(entry{Role: "compaction", Text: summary})
+			replayCompaction(summary)
+		}
+		a.dropped = func(ps []prompt) {
+			a.mu.Lock()
+			held = append(held, ps...)
+			a.mu.Unlock()
+		}
 	}
 	for sc := scanner(); sc.Scan(); {
 		var m rpcMsg
@@ -709,13 +788,18 @@ func acp() {
 		_ = json.Unmarshal(m.Params, &p)
 		switch m.Method {
 		case "initialize":
-			reply(m.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true,
+			res := map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": true,
 				"mcpCapabilities":    map[string]bool{"http": !slices.Contains(os.Args, "--no-mcp-http"), "sse": false},
 				"promptCapabilities": map[string]bool{"image": !slices.Contains(os.Args, "--no-images"), "audio": false, "embeddedContext": false}},
-				"agentInfo": map[string]string{"name": "lux-fake", "version": "1"}})
+				"agentInfo": map[string]string{"name": "lux-fake", "version": "1"}}
+			if v2 {
+				v2Init(res)
+				standard = clientCompaction(m.Params)
+			}
+			reply(m.ID, res)
 		case "session/new":
 			a.cwd = p.Cwd
-			a.setMCP(acpMCP(p.MCPServers))
+			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
 			a.newSession()
 			reply(m.ID, map[string]any{"sessionId": a.session})
 		case "session/load":
@@ -724,8 +808,15 @@ func acp() {
 				continue
 			}
 			a.cwd = p.Cwd
-			a.setMCP(acpMCP(p.MCPServers))
+			a.setMCP(ag.mcp(acpMCP(p.MCPServers)))
 			for _, e := range a.history() {
+				if e.Role == "compaction" {
+					// OpenCode 2 replays a compaction as it reported it.
+					if replayCompaction != nil {
+						replayCompaction(e.Text)
+					}
+					continue
+				}
 				kind := "agent_message_chunk"
 				if e.Role == "user" {
 					kind = "user_message_chunk"
@@ -739,11 +830,43 @@ func acp() {
 			reply(m.ID, map[string]any{})
 		case "session/prompt":
 			pr := promptOf(p.Prompt, oc.messageID())
+			if v2 {
+				a.mu.Lock()
+				running := a.cancel != nil
+				a.mu.Unlock()
+				if running {
+					fail(m.ID, -32603, "Internal error: Session already has an active ACP prompt: "+a.session)
+					continue
+				}
+				go runLoop(pr, []json.RawMessage{m.ID})
+				continue
+			}
 			oc.stored(pr)
+			if ag.on {
+				// agy answers the turn's newest prompt so far end_turn
+				// at once, and this one when the turn ends.
+				var prev json.RawMessage
+				if a.join(pr, func() { prev = ag.joined(m.ID) }) {
+					reply(prev, map[string]any{"stopReason": "end_turn"})
+					continue
+				}
+				go runLoop(pr, []json.RawMessage{m.ID})
+				continue
+			}
 			if a.join(pr, func() { waiters = append(waiters, m.ID) }) {
 				continue
 			}
 			go runLoop(pr, []json.RawMessage{m.ID})
+		case "_session/steering":
+			if !v2 {
+				fail(m.ID, -32601, "Method not found")
+				continue
+			}
+			if a.addSteer(promptOf(p.Prompt, oc.messageID())) {
+				reply(m.ID, map[string]any{"outcome": "injected"})
+			} else {
+				reply(m.ID, map[string]any{"outcome": "promptRequired", "reason": "noRunningTurn"})
+			}
 		case "session/cancel":
 			a.cancelTurn()
 		default:
@@ -767,7 +890,15 @@ func acp() {
 // tool call after it), it runs as the next turn, as Claude Code does. A
 // line with a "uuid" gets msg_lifecycle_v1 command_lifecycle frames:
 // queued, started when read, completed (or cancelled with its turn).
-// A control_request interrupt cancels the running turn.
+// A control_request interrupt cancels the running turn; the lines queued
+// behind it are not cancelled but listed in the response's still_queued
+// and run next, and the cancelled turn's result says aborted_tools (claude
+// 2.1.353). Each turn starts with a system/init, the prompt's
+// command_lifecycle queued and started before it.
+// LUX_FAKE_CLAUDE_CANCEL_QUEUED=1 speaks the interrupt of Claude Code
+// before 2.1.353 instead: the lines queued behind the turn are cancelled
+// with it (command_lifecycle cancelled, after the turn's result) and
+// still_queued is empty, so lux resends them.
 // SIGINT ends the turn cleanly and exits 0, as the real CLI does in -p
 // mode. When stdin closes, queued turns
 // finish before it exits, as the real CLI does in -p mode.
@@ -775,24 +906,34 @@ func streamJSON() {
 	a := newAgent()
 	a.dir = claudeProjectDir(a.cwd)
 	a.finalStepEndsTurn = true
+	cancelQueued := os.Getenv("LUX_FAKE_CLAUDE_CANCEL_QUEUED") == "1"
+	a.keepUnread = !cancelQueued
 	lifecycle := func(p prompt, state string) {
 		if p.id != "" {
 			a.send(map[string]any{"type": "command_lifecycle", "command_uuid": p.id, "state": state,
 				"uuid": fmt.Sprintf("lc-%d", time.Now().UnixNano()), "session_id": a.session})
 		}
 	}
-	var started []prompt // read in the running turn
-	a.dropped = func(ps []prompt) {
-		go func() {
-			time.Sleep(20 * time.Millisecond) // after the result
-			for _, p := range ps {
-				lifecycle(p, "cancelled")
-			}
-		}()
+	if cancelQueued {
+		a.dropped = func(ps []prompt) {
+			go func() {
+				time.Sleep(20 * time.Millisecond) // after the result
+				for _, p := range ps {
+					lifecycle(p, "cancelled")
+				}
+			}()
+		}
 	}
+	var started []prompt // read in the running turn
+	var initLine func()
 	a.read = func(p prompt) {
 		started = append(started, p)
 		lifecycle(p, "started")
+		// Each turn's system/init comes after its prompt's queued and
+		// started frames, the first turn's too (claude 2.1.353).
+		if len(started) == 1 {
+			initLine()
+		}
 	}
 	a.emit = func(s string) {
 		a.send(map[string]any{"type": "assistant", "session_id": a.session,
@@ -840,8 +981,11 @@ func streamJSON() {
 	} else {
 		a.newSession()
 	}
-	a.send(map[string]any{"type": "system", "subtype": "init", "session_id": a.session, "cwd": a.cwd,
-		"capabilities": []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}})
+	initLine = func() {
+		a.send(map[string]any{"type": "system", "subtype": "init", "session_id": a.session, "cwd": a.cwd,
+			"claude_code_version": "2.1.353",
+			"capabilities":        []string{"interrupt_receipt_v1", "interrupt_cancel_queued_v1", "msg_lifecycle_v1"}})
+	}
 
 	sigs := make(chan os.Signal, 1)
 	signal.Notify(sigs, syscall.SIGINT)
@@ -872,7 +1016,7 @@ func streamJSON() {
 			started = nil
 			reason := "completed"
 			if a.runTurn(p, c) {
-				reason = "aborted_streaming"
+				reason = "aborted_tools"
 			}
 			// Steers the turn read end with it, then its result, then the
 			// prompt that started it (as claude 2.1.280 orders them).
@@ -882,7 +1026,11 @@ func streamJSON() {
 			a.mu.Lock()
 			queued := len(turns) + len(a.carry)
 			a.mu.Unlock()
-			a.send(map[string]any{"type": "result", "subtype": "success", "session_id": a.session,
+			subtype := "success"
+			if reason != "completed" {
+				subtype = "error_during_execution"
+			}
+			a.send(map[string]any{"type": "result", "subtype": subtype, "session_id": a.session,
 				"terminal_reason": reason, "queued_turn_count": queued, "num_turns": len(started),
 				// Usage as Claude Code reports it on its result line.
 				"usage": map[string]any{"input_tokens": 3, "output_tokens": 9}, "total_cost_usd": 0.0001})
@@ -912,14 +1060,23 @@ func streamJSON() {
 				turns <- p
 			}
 		case "control_request":
+			queued := []string{}
 			if m.Request.Subtype == "interrupt" {
+				if !cancelQueued {
+					// The lines queued behind the turn stay queued: listed
+					// here, then run as the next turn (claude 2.1.353).
+					a.mu.Lock()
+					for _, p := range append(slices.Clone(a.carry), a.steer...) {
+						if p.id != "" {
+							queued = append(queued, p.id)
+						}
+					}
+					a.mu.Unlock()
+				}
 				a.cancelTurn()
 			}
-			// interrupt_cancel_queued_v1: the lines queued behind the turn
-			// are cancelled with it (command_lifecycle cancelled, after the
-			// turn's result).
 			a.send(map[string]any{"type": "control_response", "response": map[string]any{
-				"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": []string{}}}})
+				"subtype": "success", "request_id": m.RequestID, "response": map[string]any{"still_queued": queued}}})
 		}
 	}
 	close(turns)
