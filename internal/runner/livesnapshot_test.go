@@ -1470,6 +1470,15 @@ func TestStopsAndInterruptsEndOnlyTheirRunsExport(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("the export never ended")
 			}
+			// The stop goes on after the export ends: the Run's queue saves
+			// its state and, with no shim, podman stops the container. Both
+			// write in the fixture's directory, so they end before it goes.
+			drained := make(chan struct{})
+			f.r.control.enqueue(c.frame.RunID, func() { close(drained) })
+			<-drained
+			if c.frame.Type == proto.MsgStop && c.cancel {
+				waitFor(t, "podman stop never ran", func() bool { return len(f.podmanCalls("stop")) > 0 })
+			}
 		})
 	}
 }
