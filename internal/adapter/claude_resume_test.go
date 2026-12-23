@@ -189,9 +189,14 @@ func TestClaudeLostSessionWithLuxFake(t *testing.T) {
 		t.Fatalf("build lux-fake: %v\n%s", err, out)
 	}
 	home, cwd := t.TempDir(), t.TempDir()
-	run := func(cfg proto.ShimConfig, want string) (*eventSink, int) {
+	// queued: inputs delivered before the agent starts, as a resumed Run's
+	// next message is.
+	run := func(cfg proto.ShimConfig, want string, queued ...proto.Input) (*eventSink, int) {
 		t.Helper()
 		ad := NewClaude()
+		for _, in := range queued {
+			ad.Deliver(in)
+		}
 		env := append(os.Environ(), "HOME="+home)
 		ad.WorkloadEnv(env)
 		argv, err := ad.Command(cfg)
@@ -250,10 +255,14 @@ func TestClaudeLostSessionWithLuxFake(t *testing.T) {
 	if len(matches) != 1 {
 		t.Fatalf("lux-fake kept no transcript where Claude Code would: %v", matches)
 	}
-	// The resumed session is there: resumed.
-	again, _ := run(proto.ShimConfig{Command: []string{bin}, Resume: true, SessionID: session, Prompt: "echo first"}, "claude.system")
-	if strings.Contains(again.all(), proto.EvSessionLost) {
-		t.Fatalf("a session with a transcript was lost:\n%s", again.all())
+	// The resumed session is there: resumed. A resume sends no prompt, and
+	// lux-fake, like Claude Code, says nothing until it reads an input: the
+	// next message, whose turn answers from the original session's history.
+	again, _ := run(proto.ShimConfig{Command: []string{bin}, Resume: true, SessionID: session, Prompt: "echo first"}, "claude.turn_end",
+		proto.Input{RequestID: "next", Text: "history"})
+	if events := again.all(); strings.Contains(events, proto.EvSessionLost) || !strings.Contains(events, `"session_id":"`+session+`"`) ||
+		!strings.Contains(events, "history: echo first | history") {
+		t.Fatalf("the session with a transcript was not resumed:\n%s", events)
 	}
 	// Its transcript gone (the state restored from before it): a new session
 	// runs the recovery prompt, whose last lines are the original prompt's
